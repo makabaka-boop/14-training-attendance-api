@@ -3,6 +3,7 @@ package service
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -223,6 +224,7 @@ func TestValidateThreshold_Range(t *testing.T) {
 	}{
 		{0.0, true}, {0.5, true}, {0.8, true}, {1.0, true},
 		{-0.01, false}, {1.01, false}, {2.0, false}, {-1.0, false},
+		{math.NaN(), false},
 	}
 	for _, tc := range cases {
 		_, err := ValidateThreshold(tc.v)
@@ -244,6 +246,7 @@ func TestParseThreshold(t *testing.T) {
 		{"1", 1.0, true},
 		{"abc", DefaultAttendanceThreshold, false},
 		{"1.5", DefaultAttendanceThreshold, false},
+		{"NaN", DefaultAttendanceThreshold, false},
 	}
 	for _, tc := range cases {
 		got, err := ParseThreshold(tc.s)

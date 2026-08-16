@@ -4,6 +4,7 @@ package service
 import (
 	"database/sql"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ func DefaultConfig() Config {
 // ValidateThreshold clamps/validates a threshold value. It returns the default
 // when the value is out of the legal range [0, 1].
 func ValidateThreshold(t float64) (float64, error) {
-	if t < MinAttendanceThreshold || t > MaxAttendanceThreshold {
+	if math.IsNaN(t) || t < MinAttendanceThreshold || t > MaxAttendanceThreshold {
 		return DefaultAttendanceThreshold, ErrInvalidThreshold
 	}
 	return t, nil

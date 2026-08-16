@@ -73,16 +73,29 @@ type Eligibility struct {
 	Reason         string  `json:"reason,omitempty"`
 }
 
+// eligibilityQuerier is implemented by both *sql.DB and *sql.Tx.
+type eligibilityQuerier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 // ComputeEligibility evaluates certificate eligibility for one student/course.
 // Eligible requires: a valid enrollment, at least one non-cancelled session, all
 // non-cancelled sessions completed, and a normal/late attendance rate >= threshold.
 // Missing attendance and leave/absent are treated as not-attended.
 func (svc *Service) ComputeEligibility(studentID, courseID int64) (*Eligibility, error) {
+	return svc.computeEligibility(svc.s.DB, studentID, courseID)
+}
+
+// computeEligibility evaluates eligibility against the snapshot owned by q.
+// Certificate issuance passes its write transaction here so all qualification
+// reads and the resulting insert share one atomic database operation.
+func (svc *Service) computeEligibility(q eligibilityQuerier, studentID, courseID int64) (*Eligibility, error) {
 	e := &Eligibility{StudentID: studentID, CourseID: courseID}
 
 	// Enrollment must be valid (enrolled, not cancelled).
 	var enrolled int
-	if err := svc.s.DB.QueryRow(
+	if err := q.QueryRow(
 		`SELECT COUNT(*) FROM enrollments WHERE student_id=? AND course_id=? AND status='enrolled'`,
 		studentID, courseID).Scan(&enrolled); err != nil {
 		return nil, err
@@ -94,7 +107,7 @@ func (svc *Service) ComputeEligibility(studentID, courseID int64) (*Eligibility,
 
 	// An active certificate already exists.
 	var active int
-	if err := svc.s.DB.QueryRow(
+	if err := q.QueryRow(
 		`SELECT COUNT(*) FROM certificates WHERE student_id=? AND course_id=? AND status='active'`,
 		studentID, courseID).Scan(&active); err != nil {
 		return nil, err
@@ -102,7 +115,7 @@ func (svc *Service) ComputeEligibility(studentID, courseID int64) (*Eligibility,
 	e.HasActiveCert = active > 0
 
 	// Non-cancelled sessions of the course.
-	rows, err := svc.s.DB.Query(
+	rows, err := q.Query(
 		`SELECT id FROM sessions WHERE course_id=? AND status!='cancelled' ORDER BY id`, courseID)
 	if err != nil {
 		return nil, err
@@ -125,7 +138,7 @@ func (svc *Service) ComputeEligibility(studentID, courseID int64) (*Eligibility,
 
 	// All non-cancelled sessions must have ended (status = completed).
 	var notEnded int
-	if err := svc.s.DB.QueryRow(
+	if err := q.QueryRow(
 		`SELECT COUNT(*) FROM sessions WHERE course_id=? AND status!='cancelled' AND status!='completed'`,
 		courseID).Scan(&notEnded); err != nil {
 		return nil, err
@@ -138,7 +151,7 @@ func (svc *Service) ComputeEligibility(studentID, courseID int64) (*Eligibility,
 	// Count attended (normal/late) per session. Missing attendance => not attended.
 	for _, sid := range sessionIDs {
 		var st string
-		err := svc.s.DB.QueryRow(
+		err := q.QueryRow(
 			`SELECT status FROM attendance WHERE session_id=? AND student_id=?`, sid, studentID).Scan(&st)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -197,21 +210,29 @@ func insertCertificateTx(tx *sql.Tx, c *model.Certificate) error {
 // holds no active certificate. Concurrency-safe: the partial unique index is the
 // final guard, so concurrent callers see at most one succeed and the rest ErrDuplicate.
 func (svc *Service) GenerateCertificate(studentID, courseID int64, grade, operator string) (*model.Certificate, error) {
-	if _, err := svc.GetCourse(courseID); err != nil {
-		return nil, err
-	}
-	elig, err := svc.ComputeEligibility(studentID, courseID)
-	if err != nil {
-		return nil, err
-	}
-	if !elig.Eligible {
-		return nil, &EligibilityError{Reason: elig.Reason}
-	}
-	if elig.HasActiveCert {
-		return nil, ErrDuplicate
-	}
 	cert := &model.Certificate{CourseID: courseID, StudentID: studentID, Grade: strings.TrimSpace(grade), Operator: operator}
-	err = svc.s.InTx(func(tx *sql.Tx) error {
+	err := svc.s.InTx(func(tx *sql.Tx) error {
+		// Acquire the SQLite writer lock before computing eligibility. A
+		// concurrent attendance correction or enrollment cancellation must then
+		// commit wholly before this snapshot or wait until issuance finishes.
+		res, err := tx.Exec(
+			`UPDATE courses SET updated_at=updated_at WHERE id=? AND deleted_at IS NULL`, courseID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		elig, err := svc.computeEligibility(tx, studentID, courseID)
+		if err != nil {
+			return err
+		}
+		if !elig.Eligible {
+			return &EligibilityError{Reason: elig.Reason}
+		}
+		if elig.HasActiveCert {
+			return ErrDuplicate
+		}
 		if err := insertCertificateTx(tx, cert); err != nil {
 			return err
 		}
