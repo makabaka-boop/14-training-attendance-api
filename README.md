@@ -116,6 +116,17 @@ go test ./...
 - `GET /api/stats/courses/{id}/attendance-rate` 课程出勤率
 - `GET /api/stats/instructors/{id}/hours?start_date=2026-07-01&end_date=2026-07-31` 讲师课时统计（日期范围参数必须完整合法）
 
+### 请假申请（迭代一）
+- `POST /api/leaves` 提交请假申请（校验：学员已有效报名该课次课程、须在课次结束前提交、同一学员同一课次仅一条待审批）
+  - 请求体：`{ "student_id":1, "session_id":1, "type":"sick", "reason":"感冒发烧", "attachment":"https://files/sick.png" }`
+  - `type` 取值 `sick`(病假) / `personal`(事假) / `other`(其他)；`reason` 必填；`attachment` 附件地址可选
+- `GET /api/leaves?course_id=1&session_id=1&student_id=1&status=pending&page=1&size=20` 分页查询（按课程/课次/学员/状态筛选）
+- `GET /api/leaves/{id}` 申请详情
+- `POST /api/leaves/{id}/review` 审批（通过 `approved` / 驳回 `rejected` / 撤销 `revoked`，记录 `X-Operator`）
+  - 请求体：`{ "decision":"approved", "remark":"同意请假" }`
+  - 审批已结课课次时 `remark` 必填；审批通过后，在同一事务内自动生成/更新该课次该学员的 `leave` 考勤，且不覆盖经更正接口更正过的考勤
+- `GET /api/leave-stats?course_id=1` 请假统计（可选按课程；返回各状态计数与按类型分布）
+
 ## curl 示例
 
 下面演示从建讲师到出勤率的完整流程。设服务运行在 `http://localhost:8119`。
@@ -186,6 +197,31 @@ curl -s "$BASE/api/stats/instructors/1/hours?start_date=2026-09-01&end_date=2026
 # 日期范围不完整会被拒绝
 curl -s "$BASE/api/courses?start_date=2026-09-01"
 # => {"code":1005,"message":"日期范围参数必须完整合法"}
+
+# ---------- 请假申请（迭代一） ----------
+# 13. 学员对已报名课程的某课次提交请假（须在课次结束前；同一学员同一课次仅一条待审批）
+curl -s -X POST $BASE/api/leaves -H 'Content-Type: application/json' -H 'X-Operator: student-app' -d '{
+  "student_id":1,"session_id":1,"type":"sick","reason":"感冒发烧","attachment":"https://files/sick.png"
+}'
+
+# 重复提交待审批申请会被拒绝（数据库部分唯一索引保证，并发下亦然）
+curl -s -X POST $BASE/api/leaves -H 'Content-Type: application/json' -d '{"student_id":1,"session_id":1,"type":"sick","reason":"再请一次"}'
+# => {"code":1003,"message":"重复操作"}
+
+# 14. 分页查询请假申请（按课程/课次/学员/状态筛选）
+curl -s "$BASE/api/leaves?course_id=1&status=pending&page=1&size=20"
+
+# 15. 教务审批通过（记录操作者；通过后同一事务内自动写入 leave 考勤）
+curl -s -X POST $BASE/api/leaves/1/review -H 'Content-Type: application/json' -H 'X-Operator: admin' -d '{
+  "decision":"approved","remark":"同意请假"
+}'
+
+# 审批已结课课次必须填写 remark
+curl -s -X POST $BASE/api/leaves/1/review -H 'Content-Type: application/json' -H 'X-Operator: admin' -d '{"decision":"approved"}'
+# => {"code":1004,"message":"审批已结课课次需填写补充说明"}
+
+# 16. 请假统计
+curl -s "$BASE/api/leave-stats?course_id=1"
 ```
 
 ## 报名签到流程
@@ -197,6 +233,7 @@ curl -s "$BASE/api/courses?start_date=2026-09-01"
 5. **结课与更正**：课次结束后标记 `completed`；此时考勤只能通过更正接口修改并填写原因，操作者和时间写入审计日志。
 6. **批量缺席**：课程整体结束后，调用批量缺席接口，系统在单个事务中将所有未签到学员标记为 absent，并避免重复记录。
 7. **统计**：随时查询今日课次、待签到人数、课程出勤率、讲师课时；日期范围统计要求起止日期同时提供且合法。
+8. **请假申请**：学员对已有效报名课程的某课次提交请假（类型/原因/附件），须在课次结束前提交；教务审批通过、驳回或撤销并记录操作者；审批已结课课次须填写补充说明。审批通过后，在同一事务内自动生成/更新该课次该学员的 `leave` 考勤，且不覆盖经更正接口更正过的考勤记录；申请状态与考勤原子更新。同一学员同一课次仅允许一条待审批申请，由数据库部分唯一索引在并发下可靠保证。支持按课程/课次/学员/状态分页查询，并提供请假统计接口。
 
 ## 核心规则与校验小结
 
@@ -206,9 +243,11 @@ curl -s "$BASE/api/courses?start_date=2026-09-01"
 - **签到**：状态四选一；签到时间不得早于课次开始前一小时；同一课次+学员唯一。
 - **考勤更正**：已结课课次必须通过更正接口并填写原因；记录操作者和时间。
 - **批量缺席**：课程结束后事务内批量补缺席，跳过已有记录，避免重复。
+- **请假申请**：学员须已有效报名该课次所属课程，且在课次结束前提交；`type` 三选一、`reason` 必填、`attachment` 可选。同一学员同一课次仅一条待审批申请，由 `leave_applications` 上的部分唯一索引 `WHERE status='pending'` 在并发下可靠保证；被驳回/撤销后可重新提交。
+- **请假审批**：通过 `approved` / 驳回 `rejected` / 撤销 `revoked` 三种动作，记录 `X-Operator`；审批已结课课次必须填写 `remark`（补充说明）。审批通过后，在同一事务内生成或更新该课次该学员的 `leave` 考勤；若该考勤已通过更正接口更正（`corrected=1`）则绝不覆盖。申请状态与考勤原子更新。
 - **日期范围**：作为筛选或统计参数时必须成对出现且 start ≤ end，否则 1005。
 - **软删除**：学员和课程软删除后从列表/详情隐藏，但历史报名与考勤长期保留。
-- **操作审计**：考勤更正等关键状态变化写入审计日志，记录操作者和时间。
+- **操作审计**：考勤更正、请假审批等关键状态变化写入审计日志，记录操作者和时间。
 
 ## 目录结构
 
@@ -218,7 +257,7 @@ curl -s "$BASE/api/courses?start_date=2026-09-01"
 ├── internal/
 │   ├── model/models.go          # 领域模型
 │   ├── store/store.go           # SQLite 持久化、自动建表、示例数据
-│   ├── service/                 # 业务规则（service/course/stats.go + service_test.go）
+│   ├── service/                 # 业务规则（service/course/stats/leave.go + *_test.go）
 │   └── transport/http/          # HTTP 路由/中间件/handler/dto + api_test.go
 ├── pkg/response/response.go     # 统一响应与错误码
 ├── Dockerfile                   # 生产多阶段 Dockerfile（多架构、无 CGO）

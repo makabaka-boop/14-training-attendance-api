@@ -89,6 +89,28 @@ type correctAttendanceReq struct {
 	Reason string `json:"reason"`
 }
 
+// leaveReq is the create-leave-application payload.
+type leaveReq struct {
+	StudentID  int64  `json:"student_id"`
+	SessionID  int64  `json:"session_id"`
+	Type       string `json:"type"`
+	Reason     string `json:"reason"`
+	Attachment string `json:"attachment"`
+}
+
+func (r *leaveReq) toModel() *model.LeaveApplication {
+	return &model.LeaveApplication{
+		StudentID: r.StudentID, SessionID: r.SessionID, Type: r.Type,
+		Reason: r.Reason, Attachment: r.Attachment,
+	}
+}
+
+// reviewLeaveReq carries the review decision and supplementary remark.
+type reviewLeaveReq struct {
+	Decision string `json:"decision"` // approved/rejected/revoked
+	Remark   string `json:"remark"`   // 补充说明 (结课课次审批必填)
+}
+
 // paging extracts page/size from a request.
 func paging(r *http.Request) (int, int) {
 	return atoi(r.URL.Query().Get("page")), atoi(r.URL.Query().Get("size"))

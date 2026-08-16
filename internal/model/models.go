@@ -16,13 +16,24 @@ const (
 	SessionStatusCompleted = "completed"
 	SessionStatusCancelled = "cancelled"
 
-	EnrollmentStatusEnrolled = "enrolled"
+	EnrollmentStatusEnrolled  = "enrolled"
 	EnrollmentStatusCancelled = "cancelled"
 
 	AttendanceStatusNormal = "normal"
 	AttendanceStatusLate   = "late"
 	AttendanceStatusLeave  = "leave"
 	AttendanceStatusAbsent = "absent"
+
+	// Leave application types.
+	LeaveTypeSick     = "sick"     // 病假
+	LeaveTypePersonal = "personal" // 事假
+	LeaveTypeOther    = "other"    // 其他
+
+	// Leave application statuses.
+	LeaveStatusPending  = "pending"  // 待审批
+	LeaveStatusApproved = "approved" // 通过
+	LeaveStatusRejected = "rejected" // 驳回
+	LeaveStatusRevoked  = "revoked"  // 撤销
 )
 
 // Student 学员. Soft-deleted via DeletedAt.
@@ -57,18 +68,18 @@ type CourseCategory struct {
 
 // Course 课程. Soft-deleted via DeletedAt.
 type Course struct {
-	ID          int64      `json:"id"`
-	Title       string     `json:"title"`
-	CategoryID  *int64     `json:"category_id,omitempty"`
-	Description string     `json:"description"`
-	InstructorID int64     `json:"instructor_id"`
-	Capacity    int        `json:"capacity"`
-	StartDate   string     `json:"start_date"` // YYYY-MM-DD
-	EndDate     string     `json:"end_date"`   // YYYY-MM-DD
-	Status      string     `json:"status"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	DeletedAt   *time.Time `json:"deleted_at,omitempty"`
+	ID           int64      `json:"id"`
+	Title        string     `json:"title"`
+	CategoryID   *int64     `json:"category_id,omitempty"`
+	Description  string     `json:"description"`
+	InstructorID int64      `json:"instructor_id"`
+	Capacity     int        `json:"capacity"`
+	StartDate    string     `json:"start_date"` // YYYY-MM-DD
+	EndDate      string     `json:"end_date"`   // YYYY-MM-DD
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 // Session 课次.
@@ -87,18 +98,20 @@ type Session struct {
 
 // Enrollment 报名单.
 type Enrollment struct {
-	ID          int64     `json:"id"`
-	StudentID   int64     `json:"student_id"`
-	CourseID    int64     `json:"course_id"`
-	Status      string    `json:"status"`
-	Operator    string    `json:"operator"`
-	EnrolledAt  time.Time `json:"enrolled_at"`
+	ID          int64      `json:"id"`
+	StudentID   int64      `json:"student_id"`
+	CourseID    int64      `json:"course_id"`
+	Status      string     `json:"status"`
+	Operator    string     `json:"operator"`
+	EnrolledAt  time.Time  `json:"enrolled_at"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // Attendance 考勤记录.
+// Corrected records that the row was modified via the correction interface;
+// such records are never overwritten by an automatic leave approval.
 type Attendance struct {
 	ID          int64      `json:"id"`
 	SessionID   int64      `json:"session_id"`
@@ -107,6 +120,7 @@ type Attendance struct {
 	CheckInTime *time.Time `json:"check_in_time,omitempty"`
 	Reason      string     `json:"reason,omitempty"`
 	Operator    string     `json:"operator"`
+	Corrected   bool       `json:"corrected"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
@@ -120,6 +134,24 @@ type AuditLog struct {
 	Operator   string    `json:"operator"`
 	Detail     string    `json:"detail"`
 	CreatedAt  time.Time `json:"created_at"`
+}
+
+// LeaveApplication 请假申请. A student files it against a specific session of a
+// course they are enrolled in; an admin (教务) then approves, rejects or revokes it.
+type LeaveApplication struct {
+	ID         int64      `json:"id"`
+	StudentID  int64      `json:"student_id"`
+	SessionID  int64      `json:"session_id"`
+	CourseID   int64      `json:"course_id"`
+	Type       string     `json:"type"`                 // 请假类型: sick/personal/other
+	Reason     string     `json:"reason"`               // 原因
+	Attachment string     `json:"attachment,omitempty"` // 附件地址
+	Status     string     `json:"status"`               // pending/approved/rejected/revoked
+	Remark     string     `json:"remark,omitempty"`     // 审批补充说明 (结课课次审批必填)
+	Operator   string     `json:"operator"`             // 审批操作者
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	ReviewedAt *time.Time `json:"reviewed_at,omitempty"`
 }
 
 // Page holds a paginated slice plus total count.

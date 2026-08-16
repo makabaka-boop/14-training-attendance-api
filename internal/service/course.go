@@ -17,11 +17,12 @@ type scanner interface {
 
 // Column lists shared across get/list scans.
 const (
-	courseCols = "id,title,category_id,description,instructor_id,capacity,start_date,end_date,status,created_at,updated_at,deleted_at"
+	courseCols  = "id,title,category_id,description,instructor_id,capacity,start_date,end_date,status,created_at,updated_at,deleted_at"
 	sessionCols = "id,course_id,instructor_id,title,start_time,end_time,location,status,created_at,updated_at"
 	enrollCols  = "id,student_id,course_id,status,operator,enrolled_at,cancelled_at,created_at,updated_at"
-	attCols     = "id,session_id,student_id,status,check_in_time,reason,operator,created_at,updated_at"
+	attCols     = "id,session_id,student_id,status,check_in_time,reason,operator,corrected,created_at,updated_at"
 	auditCols   = "id,action,entity_type,entity_id,operator,detail,created_at"
+	leaveCols   = "id,student_id,session_id,course_id,type,reason,attachment,status,remark,operator,created_at,updated_at,reviewed_at"
 )
 
 func scanCourse(s scanner) (*model.Course, error) {
@@ -39,8 +40,36 @@ func scanEnrollment(s scanner) (*model.Enrollment, error) {
 
 func scanAttendance(s scanner) (*model.Attendance, error) {
 	a := &model.Attendance{}
-	err := s.Scan(&a.ID, &a.SessionID, &a.StudentID, &a.Status, &a.CheckInTime, &a.Reason, &a.Operator, &a.CreatedAt, &a.UpdatedAt)
+	var corrected int
+	err := s.Scan(&a.ID, &a.SessionID, &a.StudentID, &a.Status, &a.CheckInTime, &a.Reason, &a.Operator, &corrected, &a.CreatedAt, &a.UpdatedAt)
+	a.Corrected = corrected == 1
 	return a, err
+}
+
+func scanLeave(s scanner) (*model.LeaveApplication, error) {
+	l := &model.LeaveApplication{}
+	err := s.Scan(&l.ID, &l.StudentID, &l.SessionID, &l.CourseID, &l.Type, &l.Reason, &l.Attachment,
+		&l.Status, &l.Remark, &l.Operator, &l.CreatedAt, &l.UpdatedAt, &l.ReviewedAt)
+	return l, err
+}
+
+// validLeaveType reports whether s is an accepted leave type.
+func validLeaveType(s string) bool {
+	switch s {
+	case model.LeaveTypeSick, model.LeaveTypePersonal, model.LeaveTypeOther:
+		return true
+	}
+	return false
+}
+
+// isUniqueViolation reports whether err is a SQLite UNIQUE constraint failure.
+// modernc.org/sqlite surfaces it as "constraint failed: UNIQUE constraint failed: ...".
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed")
 }
 
 // listPage runs the count + paginated select for a list endpoint, scanning each
@@ -553,7 +582,7 @@ func (svc *Service) CorrectAttendance(sessionID, studentID int64, status, reason
 	}
 	t := now()
 	res, err := svc.s.DB.Exec(
-		`UPDATE attendance SET status=?,reason=?,operator=?,updated_at=? WHERE session_id=? AND student_id=?`,
+		`UPDATE attendance SET status=?,reason=?,operator=?,corrected=1,updated_at=? WHERE session_id=? AND student_id=?`,
 		status, reason, operator, t, sessionID, studentID)
 	if err != nil {
 		return err

@@ -71,6 +71,13 @@ func Router(svc *service.Service) http.Handler {
 	// Audit logs.
 	mux.HandleFunc("GET /api/audit-logs", h.listAuditLogs)
 
+	// Leave applications.
+	mux.HandleFunc("POST /api/leaves", h.createLeave)
+	mux.HandleFunc("GET /api/leaves", h.listLeaves)
+	mux.HandleFunc("GET /api/leaves/{id}", h.getLeave)
+	mux.HandleFunc("POST /api/leaves/{id}/review", h.reviewLeave)
+	mux.HandleFunc("GET /api/leave-stats", h.leaveStats)
+
 	return chain(mux, recoverPanics, requestLog)
 }
 

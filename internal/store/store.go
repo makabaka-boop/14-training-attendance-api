@@ -44,8 +44,9 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS courses(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, category_id INTEGER, description TEXT DEFAULT '', instructor_id INTEGER NOT NULL, capacity INTEGER NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'planned', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, deleted_at DATETIME)`,
 		`CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, course_id INTEGER NOT NULL, instructor_id INTEGER NOT NULL, title TEXT NOT NULL, start_time DATETIME NOT NULL, end_time DATETIME NOT NULL, location TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'scheduled', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS enrollments(id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, course_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'enrolled', operator TEXT DEFAULT '', enrolled_at DATETIME NOT NULL, cancelled_at DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, student_id INTEGER NOT NULL, status TEXT NOT NULL, check_in_time DATETIME, reason TEXT DEFAULT '', operator TEXT DEFAULT '', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE(session_id, student_id))`,
+		`CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, student_id INTEGER NOT NULL, status TEXT NOT NULL, check_in_time DATETIME, reason TEXT DEFAULT '', operator TEXT DEFAULT '', corrected INTEGER NOT NULL DEFAULT 0, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE(session_id, student_id))`,
 		`CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, operator TEXT DEFAULT '', detail TEXT DEFAULT '', created_at DATETIME NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS leave_applications(id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, session_id INTEGER NOT NULL, course_id INTEGER NOT NULL, type TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', attachment TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', remark TEXT DEFAULT '', operator TEXT DEFAULT '', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, reviewed_at DATETIME)`,
 		`CREATE INDEX IF NOT EXISTS idx_courses_status ON courses(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_courses_instructor ON courses(instructor_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_instructor ON sessions(instructor_id)`,
@@ -53,13 +54,38 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments(student_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_enrollments_course ON enrollments(course_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_attendance_session ON attendance(session_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_leave_course ON leave_applications(course_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_leave_session ON leave_applications(session_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_leave_student ON leave_applications(student_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_leave_status ON leave_applications(status)`,
+		// Partial unique index: at most one pending application per (student, session),
+		// enforced at the database level so it holds under concurrency.
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_leave_pending ON leave_applications(student_id, session_id) WHERE status='pending'`,
 	}
 	for _, q := range stmts {
 		if _, err := s.DB.Exec(q); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	// Idempotent column additions for databases created before the corrected flag existed.
+	if err := s.addColumnIfMissing("attendance", "corrected", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	return nil
+}
+
+// addColumnIfMissing adds a column to a table unless it already exists. SQLite
+// lacks "ADD COLUMN IF NOT EXISTS", so this inspects pragma_table_info first.
+func (s *Store) addColumnIfMissing(table, col, def string) error {
+	var n int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, col).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := s.DB.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, def))
+	return err
 }
 
 // SeedCategories inserts sample course categories if the table is empty.

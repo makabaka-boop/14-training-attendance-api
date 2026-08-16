@@ -347,6 +347,51 @@ func (h *Handler) listAuditLogs(w http.ResponseWriter, r *http.Request) {
 	writeOrErr(w, res, err)
 }
 
+// ----------------------------- Leave applications -----------------------------
+
+func (h *Handler) createLeave(w http.ResponseWriter, r *http.Request) {
+	var req leaveReq
+	if !decode(w, r, &req) {
+		return
+	}
+	la := req.toModel()
+	if err := h.svc.CreateLeave(la); err != nil {
+		writeSvcErr(w, err)
+		return
+	}
+	response.Write(w, http.StatusCreated, la)
+}
+
+func (h *Handler) getLeave(w http.ResponseWriter, r *http.Request) {
+	la, err := h.svc.GetLeaveApplication(atoi64(r.PathValue("id")))
+	writeOrErr(w, la, err)
+}
+
+func (h *Handler) reviewLeave(w http.ResponseWriter, r *http.Request) {
+	var req reviewLeaveReq
+	if !decode(w, r, &req) {
+		return
+	}
+	err := h.svc.ReviewLeave(atoi64(r.PathValue("id")), req.Decision, req.Remark, operator(r))
+	writeOrErr(w, map[string]any{"reviewed": true}, err)
+}
+
+func (h *Handler) listLeaves(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := paging(r)
+	f := service.LeaveFilter{
+		CourseID: atoi64(q.Get("course_id")), SessionID: atoi64(q.Get("session_id")),
+		StudentID: atoi64(q.Get("student_id")), Status: q.Get("status"),
+	}
+	res, err := h.svc.ListLeaveApplications(f, page, size)
+	writeOrErr(w, res, err)
+}
+
+func (h *Handler) leaveStats(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.LeaveStatistics(atoi64(r.URL.Query().Get("course_id")))
+	writeOrErr(w, res, err)
+}
+
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	response.Write(w, http.StatusOK, map[string]any{
 		"status": "ok", "time": time.Now().UTC().Format(time.RFC3339), "service": "training-attendance",
@@ -373,6 +418,9 @@ func writeSvcErr(w http.ResponseWriter, err error) {
 		{service.ErrCheckInTooEarly, response.CodeBusiness},
 		{service.ErrCorrectionNeed, response.CodeBusiness},
 		{service.ErrNotEnded, response.CodeBusiness},
+		{service.ErrLeaveTooLate, response.CodeBusiness},
+		{service.ErrLeaveRemarkRequired, response.CodeBusiness},
+		{service.ErrLeaveAlreadyReviewed, response.CodeConflict},
 		{service.ErrBadDateRange, response.CodeDateRange},
 	}
 	for _, c := range cases {
