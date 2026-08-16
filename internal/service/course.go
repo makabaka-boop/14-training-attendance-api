@@ -490,19 +490,27 @@ func (svc *Service) CreateEnrollment(e *model.Enrollment, operator string) error
 	if st.Status != model.StudentStatusActive {
 		return ErrStudentInvalid
 	}
-	c, err := svc.GetCourse(e.CourseID)
-	if err != nil {
-		return ErrNotFound
-	}
-	if c.Status == model.CourseStatusArchived {
-		return errors.New("课程已归档")
-	}
 	t := now()
 	e.Status = model.EnrollmentStatusEnrolled
 	e.Operator = operator
 	e.EnrolledAt = t
 	e.CreatedAt, e.UpdatedAt = t, t
 	return svc.s.InTx(func(tx *sql.Tx) error {
+		// Course eligibility and capacity must come from the same transaction as
+		// the insert so a concurrent archive cannot be missed.
+		var capacity int
+		var courseStatus string
+		if err := tx.QueryRow(
+			`SELECT capacity, status FROM courses WHERE id=? AND deleted_at IS NULL`, e.CourseID,
+		).Scan(&capacity, &courseStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if courseStatus == model.CourseStatusArchived {
+			return errors.New("课程已归档")
+		}
 		// No active enrollment for this student+course.
 		var dup int
 		if err := tx.QueryRow(
@@ -523,15 +531,7 @@ func (svc *Service) CreateEnrollment(e *model.Enrollment, operator string) error
 		if waiting > 0 {
 			return ErrHasWaitlist
 		}
-		// Capacity check (re-read live capacity + active count inside the tx).
-		var capacity int
-		if err := tx.QueryRow(
-			`SELECT capacity FROM courses WHERE id=? AND deleted_at IS NULL`, e.CourseID).Scan(&capacity); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
+		// Capacity check uses the live capacity read in this transaction.
 		var active int
 		if err := tx.QueryRow(
 			`SELECT COUNT(*) FROM enrollments WHERE course_id=? AND status='enrolled'`, e.CourseID).Scan(&active); err != nil {

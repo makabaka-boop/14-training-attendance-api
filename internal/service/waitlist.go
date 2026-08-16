@@ -64,13 +64,6 @@ func (svc *Service) JoinWaitlist(w *model.WaitlistEntry, operator string) error 
 	if st.Status != model.StudentStatusActive {
 		return ErrStudentInvalid
 	}
-	c, err := svc.GetCourse(w.CourseID)
-	if err != nil {
-		return ErrNotFound
-	}
-	if c.Status == model.CourseStatusArchived {
-		return errors.New("课程已归档")
-	}
 	// Contact defaults to the student's reachable info.
 	contact := strings.TrimSpace(w.Contact)
 	if contact == "" {
@@ -84,6 +77,21 @@ func (svc *Service) JoinWaitlist(w *model.WaitlistEntry, operator string) error 
 	w.CreatedAt, w.UpdatedAt = t, t
 
 	err = svc.s.InTx(func(tx *sql.Tx) error {
+		// Read status and capacity in the write transaction. A concurrent archive
+		// or expansion is therefore ordered before or after the whole join.
+		var capacity int
+		var courseStatus string
+		if err := tx.QueryRow(
+			`SELECT capacity, status FROM courses WHERE id=? AND deleted_at IS NULL`, w.CourseID,
+		).Scan(&capacity, &courseStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if courseStatus == model.CourseStatusArchived {
+			return errors.New("课程已归档")
+		}
 		// No active enrollment for this course.
 		var enrolled int
 		if err := tx.QueryRow(
@@ -101,7 +109,7 @@ func (svc *Service) JoinWaitlist(w *model.WaitlistEntry, operator string) error 
 			`SELECT COUNT(*) FROM enrollments WHERE course_id=? AND status='enrolled'`, w.CourseID).Scan(&active); err != nil {
 			return err
 		}
-		if active < c.Capacity {
+		if active < capacity {
 			return ErrWaitlistFull
 		}
 		// Position = one past the current tail of the waiting queue.
