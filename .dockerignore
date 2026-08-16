@@ -1,0 +1,10 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+.git/
+.gitignore
+.DS_Store
+README.md
+BENZHI_README.md
+*.zip
