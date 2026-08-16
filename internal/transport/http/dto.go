@@ -89,6 +89,22 @@ type correctAttendanceReq struct {
 	Reason string `json:"reason"`
 }
 
+// waitlistReq is the join-waitlist payload.
+type waitlistReq struct {
+	StudentID int64  `json:"student_id"`
+	CourseID  int64  `json:"course_id"`
+	Contact   string `json:"contact"`
+}
+
+func (r *waitlistReq) toModel() *model.WaitlistEntry {
+	return &model.WaitlistEntry{StudentID: r.StudentID, CourseID: r.CourseID, Contact: r.Contact}
+}
+
+// reorderReq reorders the waiting queue for a course to the given entry ids.
+type reorderReq struct {
+	OrderedIDs []int64 `json:"ordered_ids"`
+}
+
 // paging extracts page/size from a request.
 func paging(r *http.Request) (int, int) {
 	return atoi(r.URL.Query().Get("page")), atoi(r.URL.Query().Get("size"))

@@ -17,7 +17,7 @@ type scanner interface {
 
 // Column lists shared across get/list scans.
 const (
-	courseCols = "id,title,category_id,description,instructor_id,capacity,start_date,end_date,status,created_at,updated_at,deleted_at"
+	courseCols  = "id,title,category_id,description,instructor_id,capacity,start_date,end_date,status,created_at,updated_at,deleted_at"
 	sessionCols = "id,course_id,instructor_id,title,start_time,end_time,location,status,created_at,updated_at"
 	enrollCols  = "id,student_id,course_id,status,operator,enrolled_at,cancelled_at,created_at,updated_at"
 	attCols     = "id,session_id,student_id,status,check_in_time,reason,operator,created_at,updated_at"
@@ -125,29 +125,102 @@ func (svc *Service) GetCourse(id int64) (*model.Course, error) {
 	return c, err
 }
 
-// UpdateCourse modifies a course, re-checking the validation rules.
-func (svc *Service) UpdateCourse(c *model.Course) error {
+// UpdateCourse modifies a course, re-checking the validation rules. When the
+// capacity increases and frees seats, active waitlist entries are auto-promoted
+// in queue order (up to the new capacity) inside the same transaction, writing
+// the enrollment, waitlist status, notification and audit log. Auto-promotion
+// is skipped when the course is archived or its first session has already
+// started. A capacity shrink below the current active enrollment count is
+// rejected. All guards are re-read inside the transaction so concurrent callers
+// cannot race the decision.
+func (svc *Service) UpdateCourse(c *model.Course, operator string) error {
 	if errs := validateCourse(c); len(errs) > 0 {
 		return fieldErr(errs)
-	}
-	if _, err := svc.GetCourse(c.ID); err != nil {
-		return err
 	}
 	if c.Status == "" {
 		c.Status = model.CourseStatusPlanned
 	}
-	res, err := svc.s.DB.Exec(
-		`UPDATE courses SET title=?,category_id=?,description=?,instructor_id=?,capacity=?,start_date=?,end_date=?,status=?,updated_at=?
-		 WHERE id=? AND deleted_at IS NULL`,
-		strings.TrimSpace(c.Title), c.CategoryID, c.Description, c.InstructorID, c.Capacity,
-		c.StartDate, c.EndDate, c.Status, now(), c.ID)
-	if err != nil {
-		return err
+	t := now()
+	return svc.s.InTx(func(tx *sql.Tx) error {
+		// Re-read the live course state inside the tx.
+		var curCap int
+		var curStatus string
+		if err := tx.QueryRow(
+			`SELECT capacity, status FROM courses WHERE id=? AND deleted_at IS NULL`, c.ID,
+		).Scan(&curCap, &curStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		// Live active enrollment count.
+		var active int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM enrollments WHERE course_id=? AND status='enrolled'`, c.ID,
+		).Scan(&active); err != nil {
+			return err
+		}
+		// A shrink must not drop capacity below the active enrollment count.
+		if c.Capacity < active {
+			return ErrCapacityTooSmall
+		}
+		// Apply the course update.
+		res, err := tx.Exec(
+			`UPDATE courses SET title=?,category_id=?,description=?,instructor_id=?,capacity=?,start_date=?,end_date=?,status=?,updated_at=?
+			 WHERE id=? AND deleted_at IS NULL`,
+			strings.TrimSpace(c.Title), c.CategoryID, c.Description, c.InstructorID, c.Capacity,
+			c.StartDate, c.EndDate, c.Status, t, c.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		// Auto-promote only on a capacity increase, and only when allowed
+		// (course not archived, first session not started).
+		if c.Capacity <= curCap {
+			return nil
+		}
+		if c.Status == model.CourseStatusArchived || curStatus == model.CourseStatusArchived {
+			return nil
+		}
+		started, err := firstSessionStarted(tx, c.ID)
+		if err != nil {
+			return err
+		}
+		if started {
+			return nil
+		}
+		// Drain the waiting queue up to the new capacity.
+		for active < c.Capacity {
+			pid, err := svc.promoteQueueHead(tx, c.ID, operator)
+			if err != nil {
+				return err
+			}
+			if pid == 0 {
+				break // queue empty
+			}
+			active++
+		}
+		return nil
+	})
+}
+
+// firstSessionStarted reports whether the course's first non-cancelled session
+// has already started, reading within tx for a consistent snapshot. With no
+// sessions it returns false.
+func firstSessionStarted(tx *sql.Tx, courseID int64) (bool, error) {
+	var firstStart sql.NullString
+	if err := tx.QueryRow(
+		`SELECT MIN(start_time) FROM sessions WHERE course_id=? AND status!='cancelled'`, courseID).Scan(&firstStart); err != nil {
+		return false, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	if firstStart.Valid {
+		if ft, ok := parseFirstStart(firstStart.String); ok && !now().Before(ft) {
+			return true, nil
+		}
 	}
-	return nil
+	return false, nil
 }
 
 // ArchiveCourse sets the status to archived.
@@ -228,6 +301,17 @@ func validDate(s string) bool {
 	}
 	_, err := time.Parse("2006-01-02", s)
 	return err == nil
+}
+
+// parseFirstStart parses an aggregated SQLite DATETIME returned by modernc.
+// Returns the parsed time and ok=true on success.
+func parseFirstStart(s string) (time.Time, bool) {
+	for _, layout := range []string{"2006-01-02 15:04:05 -0700 MST", time.RFC3339, "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // validateDateRange enforces "params must be complete and valid".
@@ -392,7 +476,12 @@ func (svc *Service) ListSessions(f SessionFilter, page, size int) (*model.Page[*
 	return listPage(svc.s.DB, "sessions", sessionCols, where, "ORDER BY start_time DESC, id DESC", args, page, size, scanSession)
 }
 
-// CreateEnrollment requires a valid student and a non-full course, no duplicates.
+// CreateEnrollment requires a valid student and a non-full course, with no
+// duplicate enrollment and no active waitlist entry for the same course. The
+// capacity check, waitlist check and insert run in a single transaction; a
+// partial UNIQUE index on active enrollments is the database-level guarantee
+// against concurrent duplicate enrollment. The waitlist auto-promotion path
+// (promoteQueueHead) creates enrollments directly, bypassing these checks.
 func (svc *Service) CreateEnrollment(e *model.Enrollment, operator string) error {
 	st, err := svc.GetStudent(e.StudentID)
 	if err != nil {
@@ -408,33 +497,63 @@ func (svc *Service) CreateEnrollment(e *model.Enrollment, operator string) error
 	if c.Status == model.CourseStatusArchived {
 		return errors.New("课程已归档")
 	}
-	var dup int
-	if err := svc.s.DB.QueryRow(
-		`SELECT COUNT(*) FROM enrollments WHERE student_id=? AND course_id=? AND status='enrolled'`,
-		e.StudentID, e.CourseID).Scan(&dup); err != nil {
-		return err
-	}
-	if dup > 0 {
-		return ErrDuplicate
-	}
-	count, err := svc.enrolledCount(e.CourseID)
-	if err != nil {
-		return err
-	}
-	if count >= c.Capacity {
-		return ErrCourseFull
-	}
 	t := now()
-	e.Status, e.Operator, e.EnrolledAt, e.CreatedAt, e.UpdatedAt = model.EnrollmentStatusEnrolled, operator, t, t, t
-	res, err := svc.s.DB.Exec(
-		`INSERT INTO enrollments(student_id,course_id,status,operator,enrolled_at,created_at,updated_at)
-		 VALUES(?,?,?,?,?,?,?)`,
-		e.StudentID, e.CourseID, e.Status, operator, t, t, t)
-	if err != nil {
-		return err
-	}
-	e.ID, _ = res.LastInsertId()
-	return nil
+	e.Status = model.EnrollmentStatusEnrolled
+	e.Operator = operator
+	e.EnrolledAt = t
+	e.CreatedAt, e.UpdatedAt = t, t
+	return svc.s.InTx(func(tx *sql.Tx) error {
+		// No active enrollment for this student+course.
+		var dup int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM enrollments WHERE student_id=? AND course_id=? AND status='enrolled'`,
+			e.StudentID, e.CourseID).Scan(&dup); err != nil {
+			return err
+		}
+		if dup > 0 {
+			return ErrDuplicate
+		}
+		// No active waitlist entry: a student cannot be both waiting and enrolled.
+		var waiting int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM waitlist_entries WHERE student_id=? AND course_id=? AND status='waiting'`,
+			e.StudentID, e.CourseID).Scan(&waiting); err != nil {
+			return err
+		}
+		if waiting > 0 {
+			return ErrHasWaitlist
+		}
+		// Capacity check (re-read live capacity + active count inside the tx).
+		var capacity int
+		if err := tx.QueryRow(
+			`SELECT capacity FROM courses WHERE id=? AND deleted_at IS NULL`, e.CourseID).Scan(&capacity); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		var active int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM enrollments WHERE course_id=? AND status='enrolled'`, e.CourseID).Scan(&active); err != nil {
+			return err
+		}
+		if active >= capacity {
+			return ErrCourseFull
+		}
+		res, err := tx.Exec(
+			`INSERT INTO enrollments(student_id,course_id,status,operator,enrolled_at,created_at,updated_at)
+			 VALUES(?,?,?,?,?,?,?)`,
+			e.StudentID, e.CourseID, e.Status, operator, t, t, t)
+		if err != nil {
+			// Concurrent duplicate enrollment hits the partial UNIQUE index.
+			if isUniqueViolation(err) {
+				return ErrDuplicate
+			}
+			return err
+		}
+		e.ID, _ = res.LastInsertId()
+		return nil
+	})
 }
 
 func (svc *Service) enrolledCount(courseID int64) (int, error) {
@@ -453,6 +572,11 @@ func (svc *Service) GetEnrollment(id int64) (*model.Enrollment, error) {
 }
 
 // CancelEnrollment is only permitted before the course's first session starts.
+// If auto-promotion is allowed (course not archived, first session not started),
+// the head of the course's waitlist is promoted to a formal enrollment in the
+// same transaction, and a notification + audit log are written. Concurrent
+// cancellations cannot oversell or double-promote: the single writer connection
+// serialises transactions, and the promotion UPDATE is guarded by status.
 func (svc *Service) CancelEnrollment(id int64, operator string) error {
 	e, err := svc.GetEnrollment(id)
 	if err != nil {
@@ -461,27 +585,44 @@ func (svc *Service) CancelEnrollment(id int64, operator string) error {
 	if e.Status != model.EnrollmentStatusEnrolled {
 		return ErrDuplicate
 	}
-	var firstStart sql.NullString
-	if err := svc.s.DB.QueryRow(
-		`SELECT MIN(start_time) FROM sessions WHERE course_id=? AND status!='cancelled'`, e.CourseID).Scan(&firstStart); err != nil {
+	// Cancellation is only permitted before the course's first session starts.
+	if err := svc.assertBeforeFirstSession(e.CourseID); err != nil {
 		return err
 	}
-	if firstStart.Valid {
-		// modernc returns aggregated DATETIME as "2006-01-02 15:04:05 -0700 MST".
-		for _, layout := range []string{"2006-01-02 15:04:05 -0700 MST", time.RFC3339, "2006-01-02 15:04:05"} {
-			if t, perr := time.Parse(layout, firstStart.String); perr == nil {
-				if !now().Before(t) {
-					return ErrCancelTooLate
-				}
-				break
-			}
-		}
+	// Auto-promotion runs only when the course is not archived (first-session
+	// gate already satisfied above).
+	allow, err := svc.promotionAllowed(e.CourseID)
+	if err != nil {
+		return err
 	}
 	t := now()
-	_, err = svc.s.DB.Exec(
-		`UPDATE enrollments SET status=?,cancelled_at=?,operator=?,updated_at=? WHERE id=?`,
-		model.EnrollmentStatusCancelled, t, operator, t, id)
-	return err
+	var promoted int64
+	err = svc.s.InTx(func(tx *sql.Tx) error {
+		// Cancel the enrollment. Guard by status so a double-cancel is a no-op.
+		res, err := tx.Exec(
+			`UPDATE enrollments SET status=?,cancelled_at=?,operator=?,updated_at=? WHERE id=? AND status='enrolled'`,
+			model.EnrollmentStatusCancelled, t, operator, t, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrDuplicate
+		}
+		if !allow {
+			return nil
+		}
+		pid, err := svc.promoteQueueHead(tx, e.CourseID, operator)
+		if err != nil {
+			return err
+		}
+		promoted = pid
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	_ = promoted // promoted enrollment id; audit already written inside tx
+	return nil
 }
 
 // ListEnrollments returns paginated enrollments filterable by student and course.

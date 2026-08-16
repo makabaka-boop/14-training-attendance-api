@@ -168,7 +168,7 @@ func (h *Handler) updateCourse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := req.toModel(atoi64(r.PathValue("id")))
-	if err := h.svc.UpdateCourse(c); err != nil {
+	if err := h.svc.UpdateCourse(c, operator(r)); err != nil {
 		writeSvcErr(w, err)
 		return
 	}
@@ -353,6 +353,61 @@ func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ----------------------------- Waitlist -----------------------------
+
+func (h *Handler) joinWaitlist(w http.ResponseWriter, r *http.Request) {
+	var req waitlistReq
+	if !decode(w, r, &req) {
+		return
+	}
+	e := req.toModel()
+	e.CourseID = atoi64(r.PathValue("id")) // course-scoped route; path wins over body.
+	if err := h.svc.JoinWaitlist(e, operator(r)); err != nil {
+		writeSvcErr(w, err)
+		return
+	}
+	response.Write(w, http.StatusCreated, e)
+}
+
+func (h *Handler) leaveWaitlist(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if err := h.svc.LeaveWaitlist(atoi64(q.Get("student_id")), atoi64(r.PathValue("id")), operator(r)); err != nil {
+		writeSvcErr(w, err)
+		return
+	}
+	response.Write(w, http.StatusOK, map[string]any{"cancelled": true})
+}
+
+func (h *Handler) listWaitlist(w http.ResponseWriter, r *http.Request) {
+	page, size := paging(r)
+	res, err := h.svc.ListWaitlist(atoi64(r.PathValue("id")), r.URL.Query().Get("status"), page, size)
+	writeOrErr(w, res, err)
+}
+
+func (h *Handler) reorderWaitlist(w http.ResponseWriter, r *http.Request) {
+	var req reorderReq
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := h.svc.ReorderWaitlist(atoi64(r.PathValue("id")), req.OrderedIDs, operator(r)); err != nil {
+		writeSvcErr(w, err)
+		return
+	}
+	response.Write(w, http.StatusOK, map[string]any{"reordered": true})
+}
+
+func (h *Handler) waitlistStats(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.WaitlistStats(atoi64(r.PathValue("id")))
+	writeOrErr(w, res, err)
+}
+
+func (h *Handler) listNotifications(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := paging(r)
+	res, err := h.svc.ListNotifications(atoi64(q.Get("student_id")), atoi64(q.Get("course_id")), page, size)
+	writeOrErr(w, res, err)
+}
+
 // writeSvcErr maps a service error to the unified response error.
 func writeSvcErr(w http.ResponseWriter, err error) {
 	if fe, ok := service.IsFieldError(err); ok {
@@ -374,6 +429,12 @@ func writeSvcErr(w http.ResponseWriter, err error) {
 		{service.ErrCorrectionNeed, response.CodeBusiness},
 		{service.ErrNotEnded, response.CodeBusiness},
 		{service.ErrBadDateRange, response.CodeDateRange},
+		{service.ErrWaitlistFull, response.CodeBusiness},
+		{service.ErrHasEnrollment, response.CodeConflict},
+		{service.ErrNotWaiting, response.CodeBusiness},
+		{service.ErrReorderInvalid, response.CodeValidation},
+		{service.ErrCapacityTooSmall, response.CodeConflict},
+		{service.ErrHasWaitlist, response.CodeConflict},
 	}
 	for _, c := range cases {
 		if errorsIs(err, c.match) {

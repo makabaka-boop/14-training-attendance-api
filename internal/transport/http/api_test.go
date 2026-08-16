@@ -271,3 +271,368 @@ func TestUnifiedResponseShape(t *testing.T) {
 		t.Fatalf("response missing unified envelope: %s", r.raw)
 	}
 }
+
+// ----------------------------- Waitlist -----------------------------
+
+// fillCourseHTTP enrolls `capacity` students so the course is full.
+func fillCourseHTTP(t *testing.T, h http.Handler, courseID, instrID int64, capacity int) []int64 {
+	t.Helper()
+	ids := make([]int64, 0, capacity)
+	for i := 0; i < capacity; i++ {
+		sid := do(t, h, "POST", "/api/students", map[string]any{"name": "学员"}, "").idOf()
+		do(t, h, "POST", "/api/enrollments", map[string]any{"student_id": sid, "course_id": courseID}, "")
+		ids = append(ids, sid)
+	}
+	return ids
+}
+
+// makeFullCourse creates a course at capacity 1 and fills it, returning the
+// course id and the one enrolled student id.
+func makeFullCourse(t *testing.T, h http.Handler) (courseID, enrolled int64) {
+	t.Helper()
+	instrID := do(t, h, "POST", "/api/instructors", map[string]any{"name": "张老师", "enabled": true}, "alice").idOf()
+	courseID = do(t, h, "POST", "/api/courses", map[string]any{
+		"title": "Go入门", "instructor_id": instrID, "capacity": 1,
+		"start_date": "2026-09-01", "end_date": "2026-09-30",
+	}, "alice").idOf()
+	enrolled = fillCourseHTTP(t, h, courseID, instrID, 1)[0]
+	return
+}
+
+func TestWaitlist_JoinLeaveList(t *testing.T) {
+	h := newTestServer(t)
+	cID, _ := makeFullCourse(t, h)
+	w1 := do(t, h, "POST", "/api/students", map[string]any{"name": "候补甲", "phone": "13800000010"}, "").idOf()
+	w2 := do(t, h, "POST", "/api/students", map[string]any{"name": "候补乙"}, "").idOf()
+
+	// Join waitlist.
+	r := do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": w1}, "")
+	if r.Code != 0 || r.status != http.StatusCreated {
+		t.Fatalf("join w1: %s", r.raw)
+	}
+	var entry struct {
+		Position int    `json:"position"`
+		Status   string `json:"status"`
+		Contact  string `json:"contact"`
+	}
+	_ = json.Unmarshal(r.Data, &entry)
+	if entry.Position != 1 || entry.Status != "waiting" || entry.Contact != "13800000010" {
+		t.Fatalf("unexpected entry: %+v raw=%s", entry, r.raw)
+	}
+	do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": w2}, "")
+
+	// Duplicate join rejected.
+	if r := do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": w1}, ""); r.Code != 1003 {
+		t.Fatalf("expected duplicate conflict, got %s", r.raw)
+	}
+
+	// List ordered by position.
+	r = do(t, h, "GET", "/api/courses/"+itoa(cID)+"/waitlist?page=1&size=10", nil, "")
+	var page struct {
+		Total int64 `json:"total"`
+		Items []struct {
+			StudentID int64 `json:"student_id"`
+			Position  int   `json:"position"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(r.Data, &page)
+	if page.Total != 2 || page.Items[0].StudentID != w1 || page.Items[1].StudentID != w2 {
+		t.Fatalf("list order wrong: %+v", page)
+	}
+
+	// Leave waitlist.
+	if r := do(t, h, "DELETE", "/api/courses/"+itoa(cID)+"/waitlist?student_id="+itoa(w1), nil, ""); r.Code != 0 {
+		t.Fatalf("leave: %s", r.raw)
+	}
+	// w1 can now rejoin.
+	if r := do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": w1}, ""); r.Code != 0 {
+		t.Fatalf("rejoin after leave: %s", r.raw)
+	}
+}
+
+func TestWaitlist_JoinRejectedWhenNotFull(t *testing.T) {
+	h := newTestServer(t)
+	instrID := do(t, h, "POST", "/api/instructors", map[string]any{"name": "张老师", "enabled": true}, "").idOf()
+	cID := do(t, h, "POST", "/api/courses", map[string]any{
+		"title": "C", "instructor_id": instrID, "capacity": 2,
+		"start_date": "2026-09-01", "end_date": "2026-09-30",
+	}, "").idOf()
+	sid := do(t, h, "POST", "/api/students", map[string]any{"name": "甲"}, "").idOf()
+	// Course not full -> joining waitlist is a business error.
+	if r := do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": sid}, ""); r.Code != 1004 {
+		t.Fatalf("expected business error for non-full course, got %s", r.raw)
+	}
+}
+
+func TestWaitlist_JoinRejectedWhenEnrolled(t *testing.T) {
+	h := newTestServer(t)
+	cID, enrolled := makeFullCourse(t, h)
+	// Already enrolled -> cannot join waitlist (conflict).
+	if r := do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": enrolled}, ""); r.Code != 1003 {
+		t.Fatalf("expected conflict for enrolled student, got %s", r.raw)
+	}
+}
+
+func TestWaitlist_Reorder(t *testing.T) {
+	h := newTestServer(t)
+	cID, _ := makeFullCourse(t, h)
+	w1 := do(t, h, "POST", "/api/students", map[string]any{"name": "甲"}, "").idOf()
+	w2 := do(t, h, "POST", "/api/students", map[string]any{"name": "乙"}, "").idOf()
+	w3 := do(t, h, "POST", "/api/students", map[string]any{"name": "丙"}, "").idOf()
+	for _, s := range []int64{w1, w2, w3} {
+		do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": s}, "")
+	}
+	// Fetch current ids.
+	r := do(t, h, "GET", "/api/courses/"+itoa(cID)+"/waitlist", nil, "")
+	var page struct {
+		Items []struct {
+			ID int64 `json:"id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(r.Data, &page)
+	if len(page.Items) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(page.Items))
+	}
+	// Reverse order.
+	newOrder := []int64{page.Items[2].ID, page.Items[0].ID, page.Items[1].ID}
+	if r := do(t, h, "PUT", "/api/courses/"+itoa(cID)+"/waitlist/reorder", map[string]any{"ordered_ids": newOrder}, "admin"); r.Code != 0 {
+		t.Fatalf("reorder: %s", r.raw)
+	}
+	r = do(t, h, "GET", "/api/courses/"+itoa(cID)+"/waitlist", nil, "")
+	var after struct {
+		Items []struct {
+			StudentID int64 `json:"student_id"`
+			Position  int   `json:"position"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(r.Data, &after)
+	if after.Items[0].StudentID != w3 || after.Items[1].StudentID != w1 || after.Items[2].StudentID != w2 {
+		t.Fatalf("reorder not applied: %+v", after.Items)
+	}
+}
+
+func TestWaitlist_Stats(t *testing.T) {
+	h := newTestServer(t)
+	cID, _ := makeFullCourse(t, h)
+	w1 := do(t, h, "POST", "/api/students", map[string]any{"name": "甲"}, "").idOf()
+	do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": w1}, "")
+	r := do(t, h, "GET", "/api/courses/"+itoa(cID)+"/waitlist/stats", nil, "")
+	if r.Code != 0 {
+		t.Fatalf("stats: %s", r.raw)
+	}
+	var s struct {
+		Capacity     int    `json:"capacity"`
+		Enrolled     int    `json:"enrolled"`
+		Remaining    int    `json:"remaining"`
+		WaitingCount int    `json:"waiting_count"`
+		NextInLine   *int64 `json:"next_in_line"`
+	}
+	_ = json.Unmarshal(r.Data, &s)
+	if s.Capacity != 1 || s.Enrolled != 1 || s.Remaining != 0 || s.WaitingCount != 1 || s.NextInLine == nil || *s.NextInLine != w1 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+}
+
+func TestWaitlist_AutoPromotionOnCancel(t *testing.T) {
+	h := newTestServer(t)
+	cID, enrolled := makeFullCourse(t, h)
+	waiter := do(t, h, "POST", "/api/students", map[string]any{"name": "候补甲"}, "").idOf()
+	do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": waiter}, "")
+
+	// Find the enrolled student's enrollment id.
+	er := do(t, h, "GET", "/api/enrollments?course_id="+itoa(cID), nil, "")
+	var epage struct {
+		Items []struct {
+			ID        int64 `json:"id"`
+			StudentID int64 `json:"student_id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(er.Data, &epage)
+	var eID int64
+	for _, e := range epage.Items {
+		if e.StudentID == enrolled {
+			eID = e.ID
+		}
+	}
+	if eID == 0 {
+		t.Fatalf("enrollment not found")
+	}
+	// Cancel -> waiter auto-promoted.
+	if r := do(t, h, "POST", "/api/enrollments/"+itoa(eID)+"/cancel", nil, "alice"); r.Code != 0 {
+		t.Fatalf("cancel: %s", r.raw)
+	}
+	// Waiter is now enrolled.
+	er = do(t, h, "GET", "/api/enrollments?course_id="+itoa(cID)+"&status=enrolled", nil, "")
+	var after struct {
+		Items []struct {
+			StudentID int64 `json:"student_id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(er.Data, &after)
+	var saw bool
+	for _, e := range after.Items {
+		if e.StudentID == waiter {
+			saw = true
+		}
+	}
+	if !saw {
+		t.Fatalf("waiter was not promoted to enrollment: %+v", after.Items)
+	}
+	// A promotion notification exists.
+	nr := do(t, h, "GET", "/api/notifications?course_id="+itoa(cID), nil, "")
+	if nr.Code != 0 {
+		t.Fatalf("notifications: %s", nr.raw)
+	}
+	var npage struct {
+		Total int64 `json:"total"`
+	}
+	_ = json.Unmarshal(nr.Data, &npage)
+	if npage.Total != 1 {
+		t.Fatalf("expected 1 notification, got %d", npage.Total)
+	}
+	// Stats reflect full again after promotion.
+	sr := do(t, h, "GET", "/api/courses/"+itoa(cID)+"/waitlist/stats", nil, "")
+	var s struct {
+		Remaining    int `json:"remaining"`
+		WaitingCount int `json:"waiting_count"`
+	}
+	_ = json.Unmarshal(sr.Data, &s)
+	if s.Remaining != 0 || s.WaitingCount != 0 {
+		t.Fatalf("expected 0 remaining and 0 waiting after promotion, got %+v", s)
+	}
+}
+
+// makeFullCourseWithInstr creates a capacity-1 full course, returning the course
+// id, the enrolled student id, and the instructor id (needed for PUT bodies).
+func makeFullCourseWithInstr(t *testing.T, h http.Handler) (courseID, enrolled, instrID int64) {
+	t.Helper()
+	instrID = do(t, h, "POST", "/api/instructors", map[string]any{"name": "张老师", "enabled": true}, "alice").idOf()
+	courseID = do(t, h, "POST", "/api/courses", map[string]any{
+		"title": "Go入门", "instructor_id": instrID, "capacity": 1,
+		"start_date": "2026-09-01", "end_date": "2026-09-30",
+	}, "alice").idOf()
+	enrolled = do(t, h, "POST", "/api/students", map[string]any{"name": "学员甲"}, "").idOf()
+	do(t, h, "POST", "/api/enrollments", map[string]any{"student_id": enrolled, "course_id": courseID}, "")
+	return
+}
+
+func TestUpdateCourse_ExpandPromotesWaitlist(t *testing.T) {
+	h := newTestServer(t)
+	cID, _, instrID := makeFullCourseWithInstr(t, h)
+	waiter := do(t, h, "POST", "/api/students", map[string]any{"name": "候补甲"}, "").idOf()
+	do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": waiter}, "")
+
+	// Expand capacity 1 -> 2 via the course update path.
+	r := do(t, h, "PUT", "/api/courses/"+itoa(cID), map[string]any{
+		"title": "Go入门", "instructor_id": instrID, "capacity": 2,
+		"start_date": "2026-09-01", "end_date": "2026-09-30",
+	}, "alice")
+	if r.Code != 0 {
+		t.Fatalf("update course: %s", r.raw)
+	}
+	// Waiter auto-promoted to enrolled.
+	er := do(t, h, "GET", "/api/enrollments?course_id="+itoa(cID)+"&status=enrolled", nil, "")
+	var after struct {
+		Items []struct {
+			StudentID int64 `json:"student_id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(er.Data, &after)
+	var saw bool
+	for _, e := range after.Items {
+		if e.StudentID == waiter {
+			saw = true
+		}
+	}
+	if !saw {
+		t.Fatalf("waiter was not promoted on capacity expand: %+v", after.Items)
+	}
+	// One promotion notification written in the same transaction.
+	nr := do(t, h, "GET", "/api/notifications?course_id="+itoa(cID), nil, "")
+	var npage struct {
+		Total int64 `json:"total"`
+	}
+	_ = json.Unmarshal(nr.Data, &npage)
+	if npage.Total != 1 {
+		t.Fatalf("expected 1 promotion notification, got %d", npage.Total)
+	}
+	// Stats reflect full again.
+	sr := do(t, h, "GET", "/api/courses/"+itoa(cID)+"/waitlist/stats", nil, "")
+	var s struct {
+		Remaining    int `json:"remaining"`
+		WaitingCount int `json:"waiting_count"`
+	}
+	_ = json.Unmarshal(sr.Data, &s)
+	if s.Remaining != 0 || s.WaitingCount != 0 {
+		t.Fatalf("expected 0 remaining/waiting after expand+promote, got %+v", s)
+	}
+}
+
+func TestUpdateCourse_ShrinkBelowEnrolled(t *testing.T) {
+	h := newTestServer(t)
+	instrID := do(t, h, "POST", "/api/instructors", map[string]any{"name": "张老师", "enabled": true}, "").idOf()
+	cID := do(t, h, "POST", "/api/courses", map[string]any{
+		"title": "Go入门", "instructor_id": instrID, "capacity": 2,
+		"start_date": "2026-09-01", "end_date": "2026-09-30",
+	}, "").idOf()
+	for i := 0; i < 2; i++ {
+		sid := do(t, h, "POST", "/api/students", map[string]any{"name": "学员"}, "").idOf()
+		do(t, h, "POST", "/api/enrollments", map[string]any{"student_id": sid, "course_id": cID}, "")
+	}
+	// Shrink to 1 (below 2 enrolled) -> rejected as a conflict.
+	r := do(t, h, "PUT", "/api/courses/"+itoa(cID), map[string]any{
+		"title": "Go入门", "instructor_id": instrID, "capacity": 1,
+		"start_date": "2026-09-01", "end_date": "2026-09-30",
+	}, "")
+	if r.Code != 1003 {
+		t.Fatalf("expected conflict (1003) for shrink below enrolled, got %s", r.raw)
+	}
+	// Capacity unchanged (transaction rolled back).
+	cr := do(t, h, "GET", "/api/courses/"+itoa(cID), nil, "")
+	var c struct {
+		Capacity int `json:"capacity"`
+	}
+	_ = json.Unmarshal(cr.Data, &c)
+	if c.Capacity != 2 {
+		t.Fatalf("expected capacity unchanged at 2, got %d", c.Capacity)
+	}
+}
+
+func TestUpdateCourse_NoPromotionWhenArchived(t *testing.T) {
+	h := newTestServer(t)
+	cID, _, instrID := makeFullCourseWithInstr(t, h)
+	waiter := do(t, h, "POST", "/api/students", map[string]any{"name": "候补甲"}, "").idOf()
+	do(t, h, "POST", "/api/courses/"+itoa(cID)+"/waitlist", map[string]any{"student_id": waiter}, "")
+	// Archive, then expand (preserving archived status) -> no promotion.
+	do(t, h, "POST", "/api/courses/"+itoa(cID)+"/archive", nil, "alice")
+	r := do(t, h, "PUT", "/api/courses/"+itoa(cID), map[string]any{
+		"title": "Go入门", "instructor_id": instrID, "capacity": 2,
+		"start_date": "2026-09-01", "end_date": "2026-09-30", "status": "archived",
+	}, "alice")
+	if r.Code != 0 {
+		t.Fatalf("update archived course: %s", r.raw)
+	}
+	// Waiter NOT promoted.
+	er := do(t, h, "GET", "/api/enrollments?course_id="+itoa(cID)+"&status=enrolled", nil, "")
+	var after struct {
+		Items []struct {
+			StudentID int64 `json:"student_id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(er.Data, &after)
+	for _, e := range after.Items {
+		if e.StudentID == waiter {
+			t.Fatalf("waiter should NOT be promoted for archived course")
+		}
+	}
+	// Stats: 1 remaining (cap 2 - 1 enrolled), 1 still waiting.
+	sr := do(t, h, "GET", "/api/courses/"+itoa(cID)+"/waitlist/stats", nil, "")
+	var s struct {
+		Remaining    int `json:"remaining"`
+		WaitingCount int `json:"waiting_count"`
+	}
+	_ = json.Unmarshal(sr.Data, &s)
+	if s.Remaining != 1 || s.WaitingCount != 1 {
+		t.Fatalf("expected 1 remaining and 1 waiting, got %+v", s)
+	}
+}

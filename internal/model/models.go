@@ -16,13 +16,21 @@ const (
 	SessionStatusCompleted = "completed"
 	SessionStatusCancelled = "cancelled"
 
-	EnrollmentStatusEnrolled = "enrolled"
+	EnrollmentStatusEnrolled  = "enrolled"
 	EnrollmentStatusCancelled = "cancelled"
+
+	// WaitlistEntry status: waiting=排队中, promoted=已转正, cancelled=已退出.
+	WaitlistStatusWaiting   = "waiting"
+	WaitlistStatusPromoted  = "promoted"
+	WaitlistStatusCancelled = "cancelled"
 
 	AttendanceStatusNormal = "normal"
 	AttendanceStatusLate   = "late"
 	AttendanceStatusLeave  = "leave"
 	AttendanceStatusAbsent = "absent"
+
+	// Notification channels/types.
+	NotifyTypePromotion = "promotion"
 )
 
 // Student 学员. Soft-deleted via DeletedAt.
@@ -57,18 +65,18 @@ type CourseCategory struct {
 
 // Course 课程. Soft-deleted via DeletedAt.
 type Course struct {
-	ID          int64      `json:"id"`
-	Title       string     `json:"title"`
-	CategoryID  *int64     `json:"category_id,omitempty"`
-	Description string     `json:"description"`
-	InstructorID int64     `json:"instructor_id"`
-	Capacity    int        `json:"capacity"`
-	StartDate   string     `json:"start_date"` // YYYY-MM-DD
-	EndDate     string     `json:"end_date"`   // YYYY-MM-DD
-	Status      string     `json:"status"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	DeletedAt   *time.Time `json:"deleted_at,omitempty"`
+	ID           int64      `json:"id"`
+	Title        string     `json:"title"`
+	CategoryID   *int64     `json:"category_id,omitempty"`
+	Description  string     `json:"description"`
+	InstructorID int64      `json:"instructor_id"`
+	Capacity     int        `json:"capacity"`
+	StartDate    string     `json:"start_date"` // YYYY-MM-DD
+	EndDate      string     `json:"end_date"`   // YYYY-MM-DD
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 // Session 课次.
@@ -87,15 +95,15 @@ type Session struct {
 
 // Enrollment 报名单.
 type Enrollment struct {
-	ID          int64     `json:"id"`
-	StudentID   int64     `json:"student_id"`
-	CourseID    int64     `json:"course_id"`
-	Status      string    `json:"status"`
-	Operator    string    `json:"operator"`
-	EnrolledAt  time.Time `json:"enrolled_at"`
+	ID          int64      `json:"id"`
+	StudentID   int64      `json:"student_id"`
+	CourseID    int64      `json:"course_id"`
+	Status      string     `json:"status"`
+	Operator    string     `json:"operator"`
+	EnrolledAt  time.Time  `json:"enrolled_at"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // Attendance 考勤记录.
@@ -120,6 +128,38 @@ type AuditLog struct {
 	Operator   string    `json:"operator"`
 	Detail     string    `json:"detail"`
 	CreatedAt  time.Time `json:"created_at"`
+}
+
+// WaitlistEntry 课程候补记录. An active student waiting for a full course.
+// position is the queue ordering number (smaller = earlier); only meaningful
+// among rows whose status='waiting'. contact_* hold the student's reachable info
+// captured at application time.
+type WaitlistEntry struct {
+	ID        int64     `json:"id"`
+	StudentID int64     `json:"student_id"`
+	CourseID  int64     `json:"course_id"`
+	Position  int       `json:"position"`
+	Status    string    `json:"status"`
+	Contact   string    `json:"contact"`
+	AppliedAt time.Time `json:"applied_at"`
+	Operator  string    `json:"operator"`
+	// PromotedTo points to the enrollment created on promotion, if any.
+	PromotedTo *int64    `json:"promoted_to,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// Notification 通知记录. A durable record of a message sent to a student,
+// e.g. when a waitlist entry is promoted to a formal enrollment.
+type Notification struct {
+	ID        int64     `json:"id"`
+	Type      string    `json:"type"`
+	StudentID int64     `json:"student_id"`
+	CourseID  int64     `json:"course_id"`
+	Channel   string    `json:"channel"` // e.g. "sms", "email"
+	Content   string    `json:"content"`
+	Operator  string    `json:"operator"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Page holds a paginated slice plus total count.

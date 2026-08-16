@@ -46,13 +46,31 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS enrollments(id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, course_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'enrolled', operator TEXT DEFAULT '', enrolled_at DATETIME NOT NULL, cancelled_at DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, student_id INTEGER NOT NULL, status TEXT NOT NULL, check_in_time DATETIME, reason TEXT DEFAULT '', operator TEXT DEFAULT '', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE(session_id, student_id))`,
 		`CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, operator TEXT DEFAULT '', detail TEXT DEFAULT '', created_at DATETIME NOT NULL)`,
+		// Waitlist entries. position orders the queue among status='waiting'.
+		// The partial unique index below guarantees one active waitlist row
+		// per (student, course); cross-table (enrollment vs waitlist) exclusion
+		// is enforced inside a transaction in the service layer.
+		`CREATE TABLE IF NOT EXISTS waitlist_entries(id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, course_id INTEGER NOT NULL, position INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'waiting', contact TEXT DEFAULT '', applied_at DATETIME NOT NULL, operator TEXT DEFAULT '', promoted_to INTEGER, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, student_id INTEGER NOT NULL, course_id INTEGER NOT NULL, channel TEXT DEFAULT '', content TEXT DEFAULT '', operator TEXT DEFAULT '', created_at DATETIME NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS idx_courses_status ON courses(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_courses_instructor ON courses(instructor_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_instructor ON sessions(instructor_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_course ON sessions(course_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments(student_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_enrollments_course ON enrollments(course_id)`,
+		// One active enrollment per (student, course); cancelled rows are excluded
+		// so a student may re-enrol after cancelling. This is the database-level
+		// guarantee against concurrent duplicate enrollment; the service layer
+		// also checks inside a transaction.
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_enrollments_active ON enrollments(student_id, course_id) WHERE status='enrolled'`,
 		`CREATE INDEX IF NOT EXISTS idx_attendance_session ON attendance(session_id)`,
+		// One active waitlist entry per (student, course); cancelled/promoted
+		// rows are excluded so a student may re-join after leaving or promotion.
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_waitlist_active ON waitlist_entries(student_id, course_id) WHERE status='waiting'`,
+		`CREATE INDEX IF NOT EXISTS idx_waitlist_course ON waitlist_entries(course_id, position)`,
+		`CREATE INDEX IF NOT EXISTS idx_waitlist_student ON waitlist_entries(student_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_notifications_student ON notifications(student_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_notifications_course ON notifications(course_id)`,
 	}
 	for _, q := range stmts {
 		if _, err := s.DB.Exec(q); err != nil {

@@ -56,6 +56,16 @@ func Router(svc *service.Service) http.Handler {
 	mux.HandleFunc("GET /api/enrollments/{id}", h.getEnrollment)
 	mux.HandleFunc("POST /api/enrollments/{id}/cancel", h.cancelEnrollment)
 
+	// Waitlist (course-scoped under /api/courses/{id}/waitlist).
+	mux.HandleFunc("POST /api/courses/{id}/waitlist", h.joinWaitlist)
+	mux.HandleFunc("DELETE /api/courses/{id}/waitlist", h.leaveWaitlist)
+	mux.HandleFunc("GET /api/courses/{id}/waitlist", h.listWaitlist)
+	mux.HandleFunc("PUT /api/courses/{id}/waitlist/reorder", h.reorderWaitlist)
+	mux.HandleFunc("GET /api/courses/{id}/waitlist/stats", h.waitlistStats)
+
+	// Notifications.
+	mux.HandleFunc("GET /api/notifications", h.listNotifications)
+
 	// Attendance.
 	mux.HandleFunc("POST /api/sessions/{id}/attendance", h.recordAttendance)
 	mux.HandleFunc("PUT /api/sessions/{id}/attendance/{student_id}/correct", h.correctAttendance)

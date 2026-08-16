@@ -104,6 +104,16 @@ go test ./...
 - `GET /api/enrollments/{id}` 详情
 - `POST /api/enrollments/{id}/cancel` 取消报名（仅允许在首个课次开始前）
 
+### 候补队列
+- `POST /api/courses/{id}/waitlist` 加入候补（校验：学员有效、课程已满、无有效报名、无重复候补；记录申请时间/排序号/联系方式）
+- `DELETE /api/courses/{id}/waitlist?student_id=1` 退出候补
+- `GET /api/courses/{id}/waitlist?status=waiting&page=1&size=20` 候补列表（按排序号分页）
+- `PUT /api/courses/{id}/waitlist/reorder` 管理员调整顺序（body: `{"ordered_ids":[3,1,2]}`，须覆盖全部有效候补）
+- `GET /api/courses/{id}/waitlist/stats` 候补人数与剩余名额统计（剩余名额由 capacity 与有效报名实时计算）
+- `GET /api/notifications?student_id=1&course_id=1&page=1&size=20` 通知记录分页（转正时写入）
+
+> 课程人数已满后，有效学员可加入候补队列。取消正式报名时（首课开始前且课程未归档），队首有效候补自动转正为正式报名，并在同一事务内写入通知记录与审计日志。课程归档或首个课次开始后停止自动转正。
+
 ### 考勤
 - `POST /api/sessions/{id}/attendance` 签到（状态 normal/late/leave/absent；签到时间不得早于课次开始前一小时）
 - `PUT /api/sessions/{id}/attendance/{student_id}/correct` 考勤更正（已结课课次必须填写原因）
@@ -186,6 +196,30 @@ curl -s "$BASE/api/stats/instructors/1/hours?start_date=2026-09-01&end_date=2026
 # 日期范围不完整会被拒绝
 curl -s "$BASE/api/courses?start_date=2026-09-01"
 # => {"code":1005,"message":"日期范围参数必须完整合法"}
+
+# 13. 候补队列：课程满员后加入候补（设课程 1 容量已满）
+curl -s -X POST $BASE/api/courses/1/waitlist -H 'Content-Type: application/json' -d '{
+  "student_id":2,"contact":"13900000002"
+}'
+
+# 候补列表与统计
+curl -s "$BASE/api/courses/1/waitlist?page=1&size=20"
+curl -s $BASE/api/courses/1/waitlist/stats
+
+# 管理员调整顺序（须覆盖全部有效候补 id）
+curl -s -X PUT $BASE/api/courses/1/waitlist/reorder -H 'Content-Type: application/json' -H 'X-Operator: admin' -d '{
+  "ordered_ids":[3,2,1]
+}'
+
+# 退出候补
+curl -s -X DELETE "$BASE/api/courses/1/waitlist?student_id=2"
+
+# 14. 转正：取消正式报名后，队首候补在同一事务内自动转正，
+#     并写入通知记录与审计日志（课程未归档且首课未开始时）
+curl -s -X POST $BASE/api/enrollments/1/cancel -H 'X-Operator: alice'
+
+# 查看通知记录（可见候补转正通知）
+curl -s "$BASE/api/notifications?course_id=1"
 ```
 
 ## 报名签到流程
@@ -202,13 +236,16 @@ curl -s "$BASE/api/courses?start_date=2026-09-01"
 
 - **课程校验**：标题必填；容量 1~200；开始日期 ≤ 结束日期；讲师必须存在且 `enabled`。
 - **课次校验**：上课时间落在课程日期范围内；同一讲师的课次时段不得重叠（已取消课次不参与重叠判断；相邻不重叠）。
-- **报名**：学员有效且 active；课程未满；同一学员不重复；取消仅限首个课次开始前。
+- **报名**：学员有效且 active；课程未满；同一学员不重复（数据库部分唯一索引 + 事务双重保证）；同一学员不能同时持有同一课程的有效报名与有效候补；取消仅限首个课次开始前。
+- **候补**：仅课程已满时可加入；同一学员不能同时拥有同一课程的有效报名与有效候补，也不能重复候补（数据库部分唯一索引 + 事务双重保证）；退出后可重新加入。取消正式报名时，若课程未归档且首课未开始，队首有效候补在同一事务内转正为正式报名，并写入通知记录与审计日志；并发取消不会超卖或重复转正。课程归档或首课开始后停止自动转正。
+- **扩容转正**：课程容量增加产生空位时，在同一事务内按队列顺序批量转正有效候补，直到填满或队列为空，并原子写入报名、候补状态、通知与审计；课程归档或首课已开始时扩容不自动转正。容量缩减不得小于当前有效报名数（否则事务回滚）。所有条件在事务内重新读取，避免并发竞态。
+- **剩余名额**：始终由 `courses.capacity` 减去有效 `enrollments` 实时计算，不维护冗余状态。
 - **签到**：状态四选一；签到时间不得早于课次开始前一小时；同一课次+学员唯一。
 - **考勤更正**：已结课课次必须通过更正接口并填写原因；记录操作者和时间。
 - **批量缺席**：课程结束后事务内批量补缺席，跳过已有记录，避免重复。
 - **日期范围**：作为筛选或统计参数时必须成对出现且 start ≤ end，否则 1005。
 - **软删除**：学员和课程软删除后从列表/详情隐藏，但历史报名与考勤长期保留。
-- **操作审计**：考勤更正等关键状态变化写入审计日志，记录操作者和时间。
+- **操作审计**：考勤更正、候补转正等关键状态变化写入审计日志，记录操作者和时间。
 
 ## 目录结构
 
