@@ -16,13 +16,16 @@ const (
 	SessionStatusCompleted = "completed"
 	SessionStatusCancelled = "cancelled"
 
-	EnrollmentStatusEnrolled = "enrolled"
+	EnrollmentStatusEnrolled  = "enrolled"
 	EnrollmentStatusCancelled = "cancelled"
 
 	AttendanceStatusNormal = "normal"
 	AttendanceStatusLate   = "late"
 	AttendanceStatusLeave  = "leave"
 	AttendanceStatusAbsent = "absent"
+
+	CertStatusActive  = "active"
+	CertStatusRevoked = "revoked"
 )
 
 // Student 学员. Soft-deleted via DeletedAt.
@@ -57,18 +60,18 @@ type CourseCategory struct {
 
 // Course 课程. Soft-deleted via DeletedAt.
 type Course struct {
-	ID          int64      `json:"id"`
-	Title       string     `json:"title"`
-	CategoryID  *int64     `json:"category_id,omitempty"`
-	Description string     `json:"description"`
-	InstructorID int64     `json:"instructor_id"`
-	Capacity    int        `json:"capacity"`
-	StartDate   string     `json:"start_date"` // YYYY-MM-DD
-	EndDate     string     `json:"end_date"`   // YYYY-MM-DD
-	Status      string     `json:"status"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	DeletedAt   *time.Time `json:"deleted_at,omitempty"`
+	ID           int64      `json:"id"`
+	Title        string     `json:"title"`
+	CategoryID   *int64     `json:"category_id,omitempty"`
+	Description  string     `json:"description"`
+	InstructorID int64      `json:"instructor_id"`
+	Capacity     int        `json:"capacity"`
+	StartDate    string     `json:"start_date"` // YYYY-MM-DD
+	EndDate      string     `json:"end_date"`   // YYYY-MM-DD
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 // Session 课次.
@@ -87,15 +90,15 @@ type Session struct {
 
 // Enrollment 报名单.
 type Enrollment struct {
-	ID          int64     `json:"id"`
-	StudentID   int64     `json:"student_id"`
-	CourseID    int64     `json:"course_id"`
-	Status      string    `json:"status"`
-	Operator    string    `json:"operator"`
-	EnrolledAt  time.Time `json:"enrolled_at"`
+	ID          int64      `json:"id"`
+	StudentID   int64      `json:"student_id"`
+	CourseID    int64      `json:"course_id"`
+	Status      string     `json:"status"`
+	Operator    string     `json:"operator"`
+	EnrolledAt  time.Time  `json:"enrolled_at"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // Attendance 考勤记录.
@@ -120,6 +123,25 @@ type AuditLog struct {
 	Operator   string    `json:"operator"`
 	Detail     string    `json:"detail"`
 	CreatedAt  time.Time `json:"created_at"`
+}
+
+// Certificate 结业证书. A revoked record is retained permanently; only one
+// active certificate may exist per (student, course), enforced by a partial
+// unique index in the store layer.
+type Certificate struct {
+	ID           int64      `json:"id"`
+	SerialNo     string     `json:"serial_no"` // globally unique, unpredictable
+	CourseID     int64      `json:"course_id"`
+	StudentID    int64      `json:"student_id"`
+	IssueDate    string     `json:"issue_date"` // YYYY-MM-DD
+	Grade        string     `json:"grade"`      // 成绩说明
+	Status       string     `json:"status"`     // active / revoked
+	Operator     string     `json:"operator"`
+	RevokeReason string     `json:"revoke_reason,omitempty"`
+	RevokedBy    string     `json:"revoked_by,omitempty"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // Page holds a paginated slice plus total count.

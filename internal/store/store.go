@@ -46,6 +46,7 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS enrollments(id INTEGER PRIMARY KEY AUTOINCREMENT, student_id INTEGER NOT NULL, course_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'enrolled', operator TEXT DEFAULT '', enrolled_at DATETIME NOT NULL, cancelled_at DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, student_id INTEGER NOT NULL, status TEXT NOT NULL, check_in_time DATETIME, reason TEXT DEFAULT '', operator TEXT DEFAULT '', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE(session_id, student_id))`,
 		`CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, operator TEXT DEFAULT '', detail TEXT DEFAULT '', created_at DATETIME NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS certificates(id INTEGER PRIMARY KEY AUTOINCREMENT, serial_no TEXT NOT NULL UNIQUE, course_id INTEGER NOT NULL, student_id INTEGER NOT NULL, issue_date TEXT NOT NULL, grade TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', operator TEXT NOT NULL DEFAULT '', revoke_reason TEXT NOT NULL DEFAULT '', revoked_by TEXT NOT NULL DEFAULT '', revoked_at DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS idx_courses_status ON courses(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_courses_instructor ON courses(instructor_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_instructor ON sessions(instructor_id)`,
@@ -53,6 +54,12 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments(student_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_enrollments_course ON enrollments(course_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_attendance_session ON attendance(session_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_cert_course ON certificates(course_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_cert_student ON certificates(student_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_cert_serial ON certificates(serial_no)`,
+		// Partial unique index: at most one ACTIVE certificate per (student, course).
+		// Revoked records are excluded, so a new active one may be issued after revocation.
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_cert_active_unique ON certificates(student_id, course_id) WHERE status='active'`,
 	}
 	for _, q := range stmts {
 		if _, err := s.DB.Exec(q); err != nil {

@@ -56,7 +56,13 @@ func main() {
 		log.Printf("seed categories: %v", err)
 	}
 
-	svc := service.New(st)
+	threshold, terr := service.ParseThreshold(os.Getenv("CERT_ATTENDANCE_THRESHOLD"))
+	if terr != nil {
+		log.Printf("invalid CERT_ATTENDANCE_THRESHOLD %q, using default %.2f: %v",
+			os.Getenv("CERT_ATTENDANCE_THRESHOLD"), service.DefaultAttendanceThreshold, terr)
+	}
+	svc := service.NewWithConfig(st, service.Config{AttendanceThreshold: threshold})
+	log.Printf("certificate attendance threshold: %.2f", svc.Threshold())
 	handler := transport.Router(svc)
 
 	srv := &http.Server{

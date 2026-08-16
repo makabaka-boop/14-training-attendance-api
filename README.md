@@ -33,6 +33,7 @@ go test ./...
 服务启动后访问 `http://localhost:8119`。环境变量：
 - `PORT`：监听端口，默认 `8119`
 - `DATA_DIR`：数据库目录，默认容器内 `/data`；本地无该目录时回退到 `./data`
+- `CERT_ATTENDANCE_THRESHOLD`：结业证书出勤率阈值（分数，`0.0~1.0`），默认 `0.8`（80%）。非法值回退默认并记录日志。例如 `CERT_ATTENDANCE_THRESHOLD=0.7` 表示出勤率达 70% 即可签发证书。
 
 ## 统一响应结构
 
@@ -115,6 +116,15 @@ go test ./...
 - `GET /api/stats/pending-checkin` 待签到人数
 - `GET /api/stats/courses/{id}/attendance-rate` 课程出勤率
 - `GET /api/stats/instructors/{id}/hours?start_date=2026-07-01&end_date=2026-07-31` 讲师课时统计（日期范围参数必须完整合法）
+- `GET /api/stats/courses/{id}/certificate-eligibility` 结业证书资格统计（符合/未符合/已签发/已作废 + 学员明细）
+
+### 结业证书（迭代三）
+- `POST /api/certificates` 生成单张证书（校验签发资格；同一学员同一课程仅保留一张有效证书，冲突返回 1003）
+- `POST /api/courses/{id}/certificates/batch` 批量生成（为课程内所有符合资格且未签发的学员生成证书，已签发/未符合者跳过；请求体可选 `{"grade":"合格"}`）
+- `GET /api/certificates/{id}` 证书详情
+- `GET /api/certificates?course_id=1&student_id=1&status=active&page=1&size=20` 证书分页列表（按课程/学员/状态筛选）
+- `POST /api/certificates/{id}/revoke` 作废证书（请求体 `{"reason":"..."}`，原因必填；记录作废者、时间与审计日志，旧记录永久保留）
+- `GET /api/certificates/verify/{serial_no}` 公开验真（按证书编号查询，仅返回课程标题、学员姓名、签发日期、成绩说明、状态；不暴露手机/邮箱等隐私）
 
 ## curl 示例
 
@@ -186,6 +196,28 @@ curl -s "$BASE/api/stats/instructors/1/hours?start_date=2026-09-01&end_date=2026
 # 日期范围不完整会被拒绝
 curl -s "$BASE/api/courses?start_date=2026-09-01"
 # => {"code":1005,"message":"日期范围参数必须完整合法"}
+
+# 13. 生成结业证书（需先结课且出勤率达阈值；同一学员同一课程仅一张有效）
+curl -s -X POST $BASE/api/certificates -H 'Content-Type: application/json' -H 'X-Operator: alice' -d '{
+  "student_id":1,"course_id":1,"grade":"优秀"
+}'
+
+# 14. 批量生成证书（为课程内所有符合资格且未签发的学员生成；请求体可选）
+curl -s -X POST $BASE/api/courses/1/certificates/batch -H 'Content-Type: application/json' -H 'X-Operator: alice' -d '{"grade":"合格"}'
+
+# 15. 证书详情
+curl -s $BASE/api/certificates/1
+
+# 16. 公开验真（按证书编号，不暴露手机/邮箱）
+curl -s $BASE/api/certificates/verify/CRT-XXXXXXXXXXXXXXXX
+
+# 17. 作废证书（原因必填，记录作废者与时间；旧记录永久保留）
+curl -s -X POST $BASE/api/certificates/1/revoke -H 'Content-Type: application/json' -H 'X-Operator: bob' -d '{
+  "reason":"成绩造假"
+}'
+
+# 18. 证书资格统计（符合/未符合/已签发/已作废 + 学员明细）
+curl -s $BASE/api/stats/courses/1/certificate-eligibility
 ```
 
 ## 报名签到流程
@@ -197,6 +229,7 @@ curl -s "$BASE/api/courses?start_date=2026-09-01"
 5. **结课与更正**：课次结束后标记 `completed`；此时考勤只能通过更正接口修改并填写原因，操作者和时间写入审计日志。
 6. **批量缺席**：课程整体结束后，调用批量缺席接口，系统在单个事务中将所有未签到学员标记为 absent，并避免重复记录。
 7. **统计**：随时查询今日课次、待签到人数、课程出勤率、讲师课时；日期范围统计要求起止日期同时提供且合法。
+8. **结业证书**：课程全部非取消课次均已结课（`completed`）后，教务可为出勤率达阈值的学员生成证书。证书编号由 `crypto/rand` 生成且由数据库唯一约束保证全局唯一；同一学员同一课程仅保留一张有效证书（部分唯一索引 + 事务保证并发安全）。考勤更正后可重新计算资格，旧证书作废后可重新签发一张新证书，旧记录永久保留。公开验真仅按证书编号返回必要信息，不暴露学员手机/邮箱。
 
 ## 核心规则与校验小结
 
@@ -209,6 +242,13 @@ curl -s "$BASE/api/courses?start_date=2026-09-01"
 - **日期范围**：作为筛选或统计参数时必须成对出现且 start ≤ end，否则 1005。
 - **软删除**：学员和课程软删除后从列表/详情隐藏，但历史报名与考勤长期保留。
 - **操作审计**：考勤更正等关键状态变化写入审计日志，记录操作者和时间。
+- **结业证书**：
+  - 签发资格：报名状态有效；课程至少有一个非取消课次且全部非取消课次均已 `completed`；`normal`/`late` 出勤率 ≥ 阈值；`leave`/`absent` 及缺勤不计有效出勤；无课次课程不得签发。
+  - 出勤率阈值默认 `0.8`（80%），合法范围 `0.0~1.0`，可通过环境变量 `CERT_ATTENDANCE_THRESHOLD` 配置（填写分数，如 `0.8`）；非法值回退默认并记录日志。
+  - 证书编号：`CRT-` + 16 位无歧义 base32（`crypto/rand`），由 `serial_no` 唯一约束保证全局唯一，生成冲突自动重试，不依赖 `MAX(id)+1`。
+  - 唯一性：同一学员同一课程至多一张 `active` 证书，由部分唯一索引 `WHERE status='active'` + 事务保证并发安全（单次/批量均适用）。
+  - 作废：必须填写原因，记录作废者、时间和审计日志；作废后旧记录永久保留，重新符合资格可签发新证书（编号不同）。
+  - 公开验真：按证书编号查询，仅返回课程标题、学员姓名、签发日期、成绩说明、状态，不返回手机/邮箱等隐私字段。
 
 ## 目录结构
 

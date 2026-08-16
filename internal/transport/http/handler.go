@@ -3,6 +3,7 @@ package http
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -32,6 +33,21 @@ func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return true
 	}
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		response.WriteError(w, response.ValidationError(map[string]string{"body": "请求体格式错误: " + err.Error()}))
+		return false
+	}
+	return true
+}
+
+// decodeOptional parses a JSON body into dst, tolerating an empty body.
+func decodeOptional(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil || r.ContentLength == 0 {
+		return true
+	}
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
 		response.WriteError(w, response.ValidationError(map[string]string{"body": "请求体格式错误: " + err.Error()}))
 		return false
 	}
@@ -353,10 +369,77 @@ func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ----------------------------- Certificates -----------------------------
+
+func (h *Handler) generateCertificate(w http.ResponseWriter, r *http.Request) {
+	var req generateCertReq
+	if !decode(w, r, &req) {
+		return
+	}
+	cert, err := h.svc.GenerateCertificate(req.StudentID, req.CourseID, req.Grade, operator(r))
+	if err != nil {
+		writeSvcErr(w, err)
+		return
+	}
+	response.Write(w, http.StatusCreated, cert)
+}
+
+func (h *Handler) batchGenerateCertificates(w http.ResponseWriter, r *http.Request) {
+	var req batchCertReq
+	if !decodeOptional(w, r, &req) {
+		return
+	}
+	res, err := h.svc.BatchGenerateCertificates(atoi64(r.PathValue("id")), req.Grade, operator(r))
+	writeOrErr(w, res, err)
+}
+
+func (h *Handler) getCertificate(w http.ResponseWriter, r *http.Request) {
+	c, err := h.svc.GetCertificate(atoi64(r.PathValue("id")))
+	writeOrErr(w, c, err)
+}
+
+func (h *Handler) listCertificates(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := paging(r)
+	res, err := h.svc.ListCertificates(atoi64(q.Get("course_id")), atoi64(q.Get("student_id")), q.Get("status"), page, size)
+	writeOrErr(w, res, err)
+}
+
+func (h *Handler) revokeCertificate(w http.ResponseWriter, r *http.Request) {
+	var req revokeCertReq
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := h.svc.RevokeCertificate(atoi64(r.PathValue("id")), req.Reason, operator(r)); err != nil {
+		writeSvcErr(w, err)
+		return
+	}
+	response.Write(w, http.StatusOK, map[string]any{"revoked": true})
+}
+
+func (h *Handler) verifyCertificate(w http.ResponseWriter, r *http.Request) {
+	serial := r.PathValue("serial_no")
+	if strings.TrimSpace(serial) == "" {
+		writeSvcErr(w, service.ErrNotFound)
+		return
+	}
+	ver, err := h.svc.VerifyCertificate(serial)
+	writeOrErr(w, ver, err)
+}
+
+func (h *Handler) certificateStats(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.CertificateStats(atoi64(r.PathValue("id")))
+	writeOrErr(w, res, err)
+}
+
 // writeSvcErr maps a service error to the unified response error.
 func writeSvcErr(w http.ResponseWriter, err error) {
 	if fe, ok := service.IsFieldError(err); ok {
 		response.WriteError(w, response.ValidationError(fe.Fields))
+		return
+	}
+	if ee, ok := service.IsEligibilityError(err); ok {
+		response.WriteError(w, response.NewError(response.CodeBusiness, http.StatusBadRequest, ee.Reason))
 		return
 	}
 	cases := []struct {

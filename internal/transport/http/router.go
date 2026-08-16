@@ -67,9 +67,18 @@ func Router(svc *service.Service) http.Handler {
 	mux.HandleFunc("GET /api/stats/pending-checkin", h.pendingCheckin)
 	mux.HandleFunc("GET /api/stats/courses/{id}/attendance-rate", h.courseAttendanceRate)
 	mux.HandleFunc("GET /api/stats/instructors/{id}/hours", h.instructorHours)
+	mux.HandleFunc("GET /api/stats/courses/{id}/certificate-eligibility", h.certificateStats)
 
 	// Audit logs.
 	mux.HandleFunc("GET /api/audit-logs", h.listAuditLogs)
+
+	// Certificates (结业证书).
+	mux.HandleFunc("POST /api/certificates", h.generateCertificate)
+	mux.HandleFunc("GET /api/certificates", h.listCertificates)
+	mux.HandleFunc("GET /api/certificates/{id}", h.getCertificate)
+	mux.HandleFunc("POST /api/certificates/{id}/revoke", h.revokeCertificate)
+	mux.HandleFunc("GET /api/certificates/verify/{serial_no}", h.verifyCertificate)
+	mux.HandleFunc("POST /api/courses/{id}/certificates/batch", h.batchGenerateCertificates)
 
 	return chain(mux, recoverPanics, requestLog)
 }

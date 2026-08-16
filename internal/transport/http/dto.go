@@ -89,6 +89,20 @@ type correctAttendanceReq struct {
 	Reason string `json:"reason"`
 }
 
+type generateCertReq struct {
+	StudentID int64  `json:"student_id"`
+	CourseID  int64  `json:"course_id"`
+	Grade     string `json:"grade"`
+}
+
+type batchCertReq struct {
+	Grade string `json:"grade"`
+}
+
+type revokeCertReq struct {
+	Reason string `json:"reason"`
+}
+
 // paging extracts page/size from a request.
 func paging(r *http.Request) (int, int) {
 	return atoi(r.URL.Query().Get("page")), atoi(r.URL.Query().Get("size"))

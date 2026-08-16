@@ -4,6 +4,7 @@ package service
 import (
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,28 +14,85 @@ import (
 
 // Common sentinel errors mapped to response.Error in transport.
 var (
-	ErrNotFound        = errors.New("资源不存在")
-	ErrStudentInvalid  = errors.New("学员无效")
-	ErrInstructorOff   = errors.New("讲师未启用")
-	ErrDuplicate       = errors.New("重复操作")
-	ErrCourseFull      = errors.New("课程已满")
-	ErrOverlap         = errors.New("时间段重叠")
-	ErrCancelTooLate   = errors.New("首个课次已开始，无法取消报名")
-	ErrCheckInTooEarly = errors.New("签到时间不得早于课次开始前一小时")
-	ErrCorrectionNeed  = errors.New("已结课课次考勤须通过更正接口修改并填写原因")
-	ErrNotEnded        = errors.New("课程尚未结束")
-	ErrBadDateRange    = errors.New("日期范围参数必须完整合法")
+	ErrNotFound         = errors.New("资源不存在")
+	ErrStudentInvalid   = errors.New("学员无效")
+	ErrInstructorOff    = errors.New("讲师未启用")
+	ErrDuplicate        = errors.New("重复操作")
+	ErrCourseFull       = errors.New("课程已满")
+	ErrOverlap          = errors.New("时间段重叠")
+	ErrCancelTooLate    = errors.New("首个课次已开始，无法取消报名")
+	ErrCheckInTooEarly  = errors.New("签到时间不得早于课次开始前一小时")
+	ErrCorrectionNeed   = errors.New("已结课课次考勤须通过更正接口修改并填写原因")
+	ErrNotEnded         = errors.New("课程尚未结束")
+	ErrBadDateRange     = errors.New("日期范围参数必须完整合法")
+	ErrInvalidThreshold = errors.New("出勤率阈值需在0至1之间")
 )
+
+// Attendance-threshold configuration. The threshold is the minimum fraction of
+// normal/late attendance (out of all non-cancelled sessions) required to earn
+// a certificate.
+const (
+	DefaultAttendanceThreshold = 0.8
+	MinAttendanceThreshold     = 0.0
+	MaxAttendanceThreshold     = 1.0
+)
+
+// Config carries tunable service settings.
+type Config struct {
+	AttendanceThreshold float64
+}
+
+// DefaultConfig returns the default configuration.
+func DefaultConfig() Config {
+	return Config{AttendanceThreshold: DefaultAttendanceThreshold}
+}
+
+// ValidateThreshold clamps/validates a threshold value. It returns the default
+// when the value is out of the legal range [0, 1].
+func ValidateThreshold(t float64) (float64, error) {
+	if t < MinAttendanceThreshold || t > MaxAttendanceThreshold {
+		return DefaultAttendanceThreshold, ErrInvalidThreshold
+	}
+	return t, nil
+}
+
+// ParseThreshold parses an env-style threshold string (a fraction in [0,1]).
+// An empty string yields the default; an invalid value yields the default + error.
+func ParseThreshold(s string) (float64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return DefaultAttendanceThreshold, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return DefaultAttendanceThreshold, ErrInvalidThreshold
+	}
+	return ValidateThreshold(f)
+}
 
 // Service holds business logic and orchestrates the store.
 type Service struct {
-	s *store.Store
+	s         *store.Store
+	threshold float64
 }
 
-// New constructs a Service.
+// New constructs a Service with the default attendance threshold.
 func New(s *store.Store) *Service {
-	return &Service{s: s}
+	return &Service{s: s, threshold: DefaultAttendanceThreshold}
 }
+
+// NewWithConfig constructs a Service with the given configuration. An invalid
+// threshold falls back to the default.
+func NewWithConfig(s *store.Store, cfg Config) *Service {
+	t, err := ValidateThreshold(cfg.AttendanceThreshold)
+	if err != nil {
+		t = DefaultAttendanceThreshold
+	}
+	return &Service{s: s, threshold: t}
+}
+
+// Threshold returns the configured attendance threshold.
+func (svc *Service) Threshold() float64 { return svc.threshold }
 
 // Clock is a package variable so tests can override the wall clock.
 var Clock = func() time.Time { return time.Now().UTC() }

@@ -17,11 +17,12 @@ type scanner interface {
 
 // Column lists shared across get/list scans.
 const (
-	courseCols = "id,title,category_id,description,instructor_id,capacity,start_date,end_date,status,created_at,updated_at,deleted_at"
+	courseCols  = "id,title,category_id,description,instructor_id,capacity,start_date,end_date,status,created_at,updated_at,deleted_at"
 	sessionCols = "id,course_id,instructor_id,title,start_time,end_time,location,status,created_at,updated_at"
 	enrollCols  = "id,student_id,course_id,status,operator,enrolled_at,cancelled_at,created_at,updated_at"
 	attCols     = "id,session_id,student_id,status,check_in_time,reason,operator,created_at,updated_at"
 	auditCols   = "id,action,entity_type,entity_id,operator,detail,created_at"
+	certCols    = "id,serial_no,course_id,student_id,issue_date,grade,status,operator,revoke_reason,revoked_by,revoked_at,created_at,updated_at"
 )
 
 func scanCourse(s scanner) (*model.Course, error) {
@@ -670,10 +671,20 @@ func validAttendanceStatus(s string) bool {
 }
 
 func (svc *Service) audit(action, entityType string, entityID int64, operator, detail string) error {
-	_, err := svc.s.DB.Exec(
+	return auditLog(svc.s.DB, action, entityType, entityID, operator, detail)
+}
+
+// auditLog writes an audit entry through db, which may be *sql.DB or *sql.Tx.
+func auditLog(db execer, action, entityType string, entityID int64, operator, detail string) error {
+	_, err := db.Exec(
 		`INSERT INTO audit_logs(action,entity_type,entity_id,operator,detail,created_at) VALUES(?,?,?,?,?,?)`,
 		action, entityType, entityID, operator, detail, now())
 	return err
+}
+
+// execer is satisfied by both *sql.DB and *sql.Tx.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
 }
 
 // ListAuditLogs returns paginated audit logs.
