@@ -98,25 +98,37 @@ func (svc *Service) ReviewLeave(id int64, decision, remark, operator string) err
 	default:
 		return fieldErr(map[string]string{"decision": "审批动作无效"})
 	}
-	la, err := svc.getLeave(id)
-	if err != nil {
-		return err
-	}
-	// Validate the state transition.
-	if !leaveTransitionAllowed(la.Status, decision) {
-		return ErrLeaveAlreadyReviewed
-	}
-	ss, err := svc.GetSession(la.SessionID)
-	if err != nil {
-		return err
-	}
-	// Reviewing an already-completed session requires a supplementary remark.
-	if ss.Status == model.SessionStatusCompleted && strings.TrimSpace(remark) == "" {
-		return ErrLeaveRemarkRequired
-	}
-	prevStatus := la.Status
-	t := now()
 	return svc.s.InTx(func(tx *sql.Tx) error {
+		// Acquire the SQLite writer lock before taking the state snapshot. This
+		// prevents a concurrent completion from changing the session between the
+		// validation read and the approval write.
+		if _, err := tx.Exec(`UPDATE leave_applications SET updated_at=updated_at WHERE id=?`, id); err != nil {
+			return err
+		}
+		la, err := scanLeave(tx.QueryRow(`SELECT `+leaveCols+` FROM leave_applications WHERE id=?`, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// Validate the state transition using the row locked by this transaction.
+		if !leaveTransitionAllowed(la.Status, decision) {
+			return ErrLeaveAlreadyReviewed
+		}
+		ss, err := scanSession(tx.QueryRow(`SELECT `+sessionCols+` FROM sessions WHERE id=?`, la.SessionID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// Reviewing an already-completed session requires a supplementary remark.
+		if ss.Status == model.SessionStatusCompleted && strings.TrimSpace(remark) == "" {
+			return ErrLeaveRemarkRequired
+		}
+		prevStatus := la.Status
+		t := now()
 		// Optimistic guard: only flip the row if it is still in the state we read.
 		// If a concurrent review changed it first, RowsAffected==0 and we abort.
 		res, err := tx.Exec(
