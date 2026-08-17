@@ -17,6 +17,12 @@ var (
 	ErrLeaveAlreadyReviewed = errors.New("请假申请已处理")
 )
 
+// reviewIntercept, when non-nil, is invoked after ReviewLeave's pre-transaction
+// validation and before its transaction begins. It is a testing seam used to
+// deterministically reproduce the race between leave review and a concurrent
+// session completion; it is nil in production.
+var reviewIntercept func(sessionID int64)
+
 // CreateLeave validates and inserts a leave application.
 //
 //   - The student must hold a valid (enrolled) registration for the session's course.
@@ -106,17 +112,33 @@ func (svc *Service) ReviewLeave(id int64, decision, remark, operator string) err
 	if !leaveTransitionAllowed(la.Status, decision) {
 		return ErrLeaveAlreadyReviewed
 	}
-	ss, err := svc.GetSession(la.SessionID)
-	if err != nil {
-		return err
-	}
-	// Reviewing an already-completed session requires a supplementary remark.
-	if ss.Status == model.SessionStatusCompleted && strings.TrimSpace(remark) == "" {
-		return ErrLeaveRemarkRequired
-	}
 	prevStatus := la.Status
 	t := now()
+	// reviewIntercept (nil in production) is a testing seam that fires after the
+	// pre-transaction checks and before the review transaction begins, letting a
+	// test deterministically inject a concurrent session completion and reproduce
+	// the race that the in-transaction session-status check below guards against.
+	if reviewIntercept != nil {
+		reviewIntercept(la.SessionID)
+	}
 	return svc.s.InTx(func(tx *sql.Tx) error {
+		// Re-read the session status *inside* the transaction. Reading it before
+		// the transaction would race a concurrent CompleteSession: the session
+		// could be flipped to "completed" between a pre-transaction read and this
+		// update, bypassing the "completed session requires a remark" rule and
+		// leaving the application, session and audit log inconsistent. Reading
+		// here makes the check atomic with the status flip below.
+		var sessionStatus string
+		if err := tx.QueryRow(`SELECT status FROM sessions WHERE id=?`, la.SessionID).Scan(&sessionStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		// Reviewing an already-completed session requires a supplementary remark.
+		if sessionStatus == model.SessionStatusCompleted && strings.TrimSpace(remark) == "" {
+			return ErrLeaveRemarkRequired
+		}
 		// Optimistic guard: only flip the row if it is still in the state we read.
 		// If a concurrent review changed it first, RowsAffected==0 and we abort.
 		res, err := tx.Exec(

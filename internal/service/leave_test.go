@@ -296,6 +296,48 @@ func TestReviewLeave_RejectAndRevoke(t *testing.T) {
 	}
 }
 
+// TestReviewLeave_ConcurrentCompletionRequiresRemark reproduces the TOCTOU race
+// between leave review and session completion deterministically. The session is
+// completed in the window between ReviewLeave's pre-transaction checks and its
+// transaction (via the reviewIntercept seam). The in-transaction session-status
+// re-read must observe the completed status and require a remark, so approving
+// a now-completed session with no remark cannot slip through — the transaction
+// rolls back, leaving the application, session and audit log consistent.
+func TestReviewLeave_ConcurrentCompletionRequiresRemark(t *testing.T) {
+	defer setClock(t, "2026-09-10 09:05:00")()
+	svc := newTestService(t)
+	_, sessionID, studentID, _ := leaveFixture(t, svc)
+	la := makeLeave(t, svc, studentID, sessionID)
+
+	// Inject a concurrent session completion between the pre-transaction checks
+	// and the review transaction. Without the in-transaction re-read this would
+	// approve a now-completed session with no remark, bypassing the rule.
+	prev := reviewIntercept
+	reviewIntercept = func(sid int64) { svc.CompleteSession(sid) }
+	t.Cleanup(func() { reviewIntercept = prev })
+
+	if err := svc.ReviewLeave(la.ID, model.LeaveStatusApproved, "", "admin"); err != ErrLeaveRemarkRequired {
+		t.Fatalf("expected ErrLeaveRemarkRequired for concurrently-completed session, got %v", err)
+	}
+	// The leave must remain pending: the transaction must have rolled back.
+	got, _ := svc.GetLeaveApplication(la.ID)
+	if got.Status != model.LeaveStatusPending {
+		t.Fatalf("leave should remain pending after aborted review, got %s", got.Status)
+	}
+	// No attendance record should have been created by the aborted approval.
+	if _, err := svc.getAttendance(sessionID, studentID); err != ErrNotFound {
+		t.Fatalf("expected no attendance after aborted review, got err=%v", err)
+	}
+	// Retrying with a remark now succeeds (the session is completed).
+	if err := svc.ReviewLeave(la.ID, model.LeaveStatusApproved, "事后审批补充说明", "admin"); err != nil {
+		t.Fatalf("approve with remark after completion: %v", err)
+	}
+	got, _ = svc.GetLeaveApplication(la.ID)
+	if got.Status != model.LeaveStatusApproved {
+		t.Fatalf("expected approved after remark, got %s", got.Status)
+	}
+}
+
 func TestReviewLeave_InvalidDecision(t *testing.T) {
 	defer setClock(t, "2026-09-10 09:05:00")()
 	svc := newTestService(t)
