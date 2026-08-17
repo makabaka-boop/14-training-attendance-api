@@ -69,7 +69,7 @@ func (svc *Service) JoinWaitlist(w *model.WaitlistEntry, operator string) error 
 		return ErrNotFound
 	}
 	if c.Status == model.CourseStatusArchived {
-		return errors.New("课程已归档")
+		return ErrCourseArchived
 	}
 	// Contact defaults to the student's reachable info.
 	contact := strings.TrimSpace(w.Contact)
@@ -94,14 +94,31 @@ func (svc *Service) JoinWaitlist(w *model.WaitlistEntry, operator string) error 
 		if enrolled > 0 {
 			return ErrHasEnrollment
 		}
+		// Re-read live capacity + status inside the tx so a concurrent archive
+		// or capacity change cannot race the "course is full" decision. The
+		// outside read is only an early fast-path; this is the authoritative
+		// check — a stale outside capacity must not admit a waitlist entry into
+		// a course that now has free seats, nor into an archived course.
+		var capacity int
+		var status string
+		if err := tx.QueryRow(
+			`SELECT capacity, status FROM courses WHERE id=? AND deleted_at IS NULL`, w.CourseID).Scan(&capacity, &status); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if status == model.CourseStatusArchived {
+			return ErrCourseArchived
+		}
 		// Only allow joining when the course is genuinely full; otherwise direct
-		// enrollment should be used. (Defensive: recompute inside the tx.)
+		// enrollment should be used.
 		var active int
 		if err := tx.QueryRow(
 			`SELECT COUNT(*) FROM enrollments WHERE course_id=? AND status='enrolled'`, w.CourseID).Scan(&active); err != nil {
 			return err
 		}
-		if active < c.Capacity {
+		if active < capacity {
 			return ErrWaitlistFull
 		}
 		// Position = one past the current tail of the waiting queue.

@@ -1,6 +1,8 @@
 package service
 
 import (
+	"database/sql"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -741,5 +743,180 @@ func TestUpdateCourse_ConcurrentExpandNoOversell(t *testing.T) {
 	np, _ := svc.ListNotifications(0, cID, 1, 50)
 	if np.Total != 2 {
 		t.Fatalf("expected 2 promotion notifications, got %d", np.Total)
+	}
+}
+
+// ----------------------------- Admin race vs enroll / waitlist -----------------------------
+//
+// JoinWaitlist and CreateEnrollment each write inside a transaction but read the
+// course archive status (and, for JoinWaitlist, the capacity) OUTSIDE the
+// transaction. When an admin concurrently archives or expands the course, that
+// outside read can be stale: an enrollment can be created in an already-archived
+// course, or a waitlist entry can be left in a course that now has free seats.
+// These tests reproduce both races. The store serialises writes (MaxOpenConns=1),
+// so the races surface as a goroutine's outside read landing before the admin tx
+// and its write tx landing after it; each scenario runs many rounds to make the
+// interleaving reliable.
+
+// archiveAndCount atomically archives a course and snapshots its active
+// enrollment count, within a single transaction. Holding the single writer
+// connection during the archive means no enrollment tx can commit concurrently,
+// so the snapshot is exactly the count at the archive instant. Any enrollment
+// whose tx commits afterwards is a post-archive enrollment.
+func archiveAndCount(t *testing.T, svc *Service, cID int64) int {
+	t.Helper()
+	var n int
+	if err := svc.s.InTx(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE courses SET status=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
+			model.CourseStatusArchived, now(), cID)
+		if err != nil {
+			return err
+		}
+		if aff, _ := res.RowsAffected(); aff == 0 {
+			return ErrNotFound
+		}
+		return tx.QueryRow(
+			`SELECT COUNT(*) FROM enrollments WHERE course_id=? AND status='enrolled'`, cID).Scan(&n)
+	}); err != nil {
+		t.Fatalf("archive+count: %v", err)
+	}
+	return n
+}
+
+// archiveAndWaitingCount atomically archives a course and snapshots its waiting
+// count, within a single transaction (see archiveAndCount for rationale).
+func archiveAndWaitingCount(t *testing.T, svc *Service, cID int64) int {
+	t.Helper()
+	var n int
+	if err := svc.s.InTx(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE courses SET status=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
+			model.CourseStatusArchived, now(), cID)
+		if err != nil {
+			return err
+		}
+		if aff, _ := res.RowsAffected(); aff == 0 {
+			return ErrNotFound
+		}
+		return tx.QueryRow(
+			`SELECT COUNT(*) FROM waitlist_entries WHERE course_id=? AND status='waiting'`, cID).Scan(&n)
+	}); err != nil {
+		t.Fatalf("archive+count: %v", err)
+	}
+	return n
+}
+
+// TestCreateEnrollment_ConcurrentArchiveRejectsPostArchiveEnroll reproduces the
+// archive race on formal enrollment. Enrollment goroutines start (outside read
+// sees "planned"), then the course is archived; any enrollment whose tx commits
+// after the archive must be rejected. A correct implementation re-checks the
+// archive status inside the tx, so the post-archive count never grows.
+func TestCreateEnrollment_ConcurrentArchiveRejectsPostArchiveEnroll(t *testing.T) {
+	defer setClock(t, "2026-09-05 10:00:00")()
+	svc := newTestService(t)
+	inID := makeInstructor(t, svc, "张老师", true)
+	const rounds, N = 30, 20
+	for round := 0; round < rounds; round++ {
+		cID := makeCourse(t, svc, inID, 50, "2026-09-01", "2026-09-30")
+		students := make([]int64, N)
+		for i := range students {
+			students[i] = makeStudent(t, svc, "学员")
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < N; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_ = svc.CreateEnrollment(&model.Enrollment{StudentID: students[i], CourseID: cID}, "op")
+			}(i)
+		}
+		runtime.Gosched() // let goroutines begin their outside reads
+		e0 := archiveAndCount(t, svc, cID)
+		wg.Wait()
+		e1, _ := svc.enrolledCount(cID)
+		if e1 != e0 {
+			t.Fatalf("round %d: %d enrollments created after archive (e0=%d e1=%d)", round, e1-e0, e0, e1)
+		}
+	}
+}
+
+// TestJoinWaitlist_ConcurrentExpandLeavesNoWaitingWhenSeatsFree reproduces the
+// capacity race on waitlist join. The course starts full (capacity 1) and is
+// concurrently expanded well beyond the number of joiners, so free seats are
+// guaranteed at the end. A correct implementation re-reads capacity inside the
+// tx, so no waiting entry is created once seats are free. A stale outside
+// capacity read lets a join slip in despite the freed seats.
+func TestJoinWaitlist_ConcurrentExpandLeavesNoWaitingWhenSeatsFree(t *testing.T) {
+	defer setClock(t, "2026-09-05 10:00:00")()
+	svc := newTestService(t)
+	inID := makeInstructor(t, svc, "张老师", true)
+	const rounds, N = 30, 15
+	for round := 0; round < rounds; round++ {
+		cID := makeCourse(t, svc, inID, 1, "2026-09-01", "2026-09-30")
+		fillCourse(t, svc, cID, 1) // full
+		students := make([]int64, N)
+		for i := range students {
+			students[i] = makeStudent(t, svc, "学员")
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < N; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_ = svc.JoinWaitlist(&model.WaitlistEntry{StudentID: students[i], CourseID: cID}, "op")
+			}(i)
+		}
+		// Expand to a capacity far larger than the student count so free seats
+		// are guaranteed; expansion auto-promotes any waiting entries it sees.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := svc.GetCourse(cID)
+			if err != nil {
+				return
+			}
+			c.Capacity = 100
+			_ = svc.UpdateCourse(c, "admin")
+		}()
+		wg.Wait()
+		rem, _ := svc.remainingSeats(cID)
+		wp, _ := svc.ListWaitlist(cID, model.WaitlistStatusWaiting, 1, 1000)
+		if wp.Total > 0 && rem > 0 {
+			t.Fatalf("round %d: %d waiting entries remain with %d free seats", round, wp.Total, rem)
+		}
+	}
+}
+
+// TestJoinWaitlist_ConcurrentArchiveRejectsPostArchiveJoin reproduces the
+// archive race on waitlist join. Join goroutines start (outside read sees
+// "planned") on a full course, then the course is archived; any join whose tx
+// commits after the archive must be rejected. A correct implementation re-checks
+// the archive status inside the tx, so the post-archive waiting count never grows.
+func TestJoinWaitlist_ConcurrentArchiveRejectsPostArchiveJoin(t *testing.T) {
+	defer setClock(t, "2026-09-05 10:00:00")()
+	svc := newTestService(t)
+	inID := makeInstructor(t, svc, "张老师", true)
+	const rounds, N = 30, 20
+	for round := 0; round < rounds; round++ {
+		cID := makeCourse(t, svc, inID, 1, "2026-09-01", "2026-09-30")
+		fillCourse(t, svc, cID, 1) // full so joins can legitimately happen pre-archive
+		students := make([]int64, N)
+		for i := range students {
+			students[i] = makeStudent(t, svc, "学员")
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < N; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_ = svc.JoinWaitlist(&model.WaitlistEntry{StudentID: students[i], CourseID: cID}, "op")
+			}(i)
+		}
+		runtime.Gosched() // let goroutines begin their outside reads
+		w0 := archiveAndWaitingCount(t, svc, cID)
+		wg.Wait()
+		wp, _ := svc.ListWaitlist(cID, model.WaitlistStatusWaiting, 1, 1000)
+		if w1 := int(wp.Total); w1 != w0 {
+			t.Fatalf("round %d: %d waiting entries created after archive (w0=%d w1=%d)", round, w1-w0, w0, w1)
+		}
 	}
 }

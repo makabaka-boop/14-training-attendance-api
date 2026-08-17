@@ -495,7 +495,7 @@ func (svc *Service) CreateEnrollment(e *model.Enrollment, operator string) error
 		return ErrNotFound
 	}
 	if c.Status == model.CourseStatusArchived {
-		return errors.New("课程已归档")
+		return ErrCourseArchived
 	}
 	t := now()
 	e.Status = model.EnrollmentStatusEnrolled
@@ -523,14 +523,20 @@ func (svc *Service) CreateEnrollment(e *model.Enrollment, operator string) error
 		if waiting > 0 {
 			return ErrHasWaitlist
 		}
-		// Capacity check (re-read live capacity + active count inside the tx).
+		// Re-read live capacity + status inside the tx so a concurrent archive
+		// cannot slip an enrollment into an archived course. The outside read
+		// is only an early fast-path; this is the authoritative check.
 		var capacity int
+		var status string
 		if err := tx.QueryRow(
-			`SELECT capacity FROM courses WHERE id=? AND deleted_at IS NULL`, e.CourseID).Scan(&capacity); err != nil {
+			`SELECT capacity, status FROM courses WHERE id=? AND deleted_at IS NULL`, e.CourseID).Scan(&capacity, &status); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrNotFound
 			}
 			return err
+		}
+		if status == model.CourseStatusArchived {
+			return ErrCourseArchived
 		}
 		var active int
 		if err := tx.QueryRow(

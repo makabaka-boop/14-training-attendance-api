@@ -16,6 +16,7 @@ var (
 	ErrNotFound         = errors.New("资源不存在")
 	ErrStudentInvalid   = errors.New("学员无效")
 	ErrInstructorOff    = errors.New("讲师未启用")
+	ErrCourseArchived   = errors.New("课程已归档")
 	ErrDuplicate        = errors.New("重复操作")
 	ErrCourseFull       = errors.New("课程已满")
 	ErrOverlap          = errors.New("时间段重叠")
